@@ -12,8 +12,10 @@
  *     upscaled 4x: rows1-2/cols0-1 = 8, rows3-5/cols0-2 = 45,
  *     rows8-10/cols3-5 = 117, rows13-15/cols0-2 = 135.
  *
- * The newer white set (big pips touching a long, thin divider line) is covered by a
- * synthetic test until a raw photo of it is added here.
+ *   whiteset-11tiles-expect145.png   145   (the newer white set, 900 px wide: the
+ *     size the app analyses a portrait photo at. Cropped from a screenshot of the
+ *     camera preview. Exact from 600 to 900 px wide; at 1100+ a crevice at one tile
+ *     corner can still add 1-2.)
  *
  * Last measured: all four crops exact; the EveryDomino blocks exact except
  * rows8-10 (114-115 of 117: two touching orange pips that still look round are
@@ -58,6 +60,14 @@
      transform). Thin parts (the divider bar, the neck between touching pips) vanish,
      and each remaining pip-deep core inside the face counts as a pip. This is what
      separates a pip from a divider bar it touches.
+     NEW (e): also before that, a failed blob whose darkest pixels are far below the
+     face is re-thresholded halfway down to them. The newer set's big dark pips are
+     recessed and shade the face between them, so a whole grid thresholds as one
+     blob; the shading drops out at the stricter threshold. Pieces must keep most of
+     the blob's area, or a corner crevice's dark middle would become a pip.
+     NEW (f): area-ratio splits are the one path that turns a shapeless dark patch
+     into pips, so their pips must sit inside a face with its holes filled, and give
+     way to any cleanly seen pip they overlap.
      Detections are then de-duplicated, because the margin in step 5 makes two
  *     touching tiles each find the pips sitting near their shared edge.
  *  5. Two passes. The first pass measures a median pip diameter; the second re-runs
@@ -150,7 +160,13 @@ export interface AnalyzeResult {
   /** The whiteness threshold actually used (differs from the input under `autoWhite`). */
   whiteThreshold: number;
   /** Present only when `opts.debug` is set; describes the final detection pass. */
-  debug?: { blobs: BlobDebug[]; singleArea: number; singleR: number };
+  debug?: {
+    blobs: BlobDebug[];
+    singleArea: number;
+    singleR: number;
+    /** Per pixel: 0 not face-like, 1 face-like but not in a face, 2+i in face i. */
+    faceMap: Uint8Array;
+  };
 }
 
 interface Component {
@@ -266,6 +282,19 @@ const CORE_MIN_FRACTION = 0.3;
  * bars (small pips, so the bar is relatively fat) 0.83 at most.
  */
 const CORE_MIN_PEAK = 0.85;
+/** A failed blob is re-thresholded when its darkest pixels are this many
+ * PIP_DARKER_BY margins below the face (i.e. the pips are dark, not pale)... */
+const RETHRESHOLD_MIN_DEPTH = 2.5;
+/** ...where "darkest" is this percentile of the blob's brightness... */
+const RETHRESHOLD_DARK_PERCENTILE = 0.2;
+/** ...and pixels more saturated than this stay pip pixels (orange, yellow, red). */
+const RETHRESHOLD_SAT = 110;
+/** The re-thresholded pieces must keep this fraction of the blob's area. */
+const RETHRESHOLD_MIN_KEPT = 0.6;
+/** A merged-split pip this many radii from a clean one is the same pip. */
+const INFERRED_OVERLAP_RADII = 1.2;
+/** Closing radius, in pip diameters, before a face's holes are filled. */
+const FILL_CLOSE_DIAMETERS = 0.8;
 /** Second-pass search margin, in median pip diameters. */
 const EDGE_MARGIN_DIAMETERS = 0.7;
 const MIN_SIZE_RATIO = 0.55;
@@ -421,6 +450,16 @@ export function analyzeImage(
     : opts.whiteThreshold;
 
   const faces = candidates.filter((c) => c.meanV >= WHITE);
+  const buildFaceMap = (): Uint8Array => {
+    const faceIdx = new Map(faces.map((c, i) => [c.id, i]));
+    const m = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      if (!face[i]) continue;
+      const fi = faceIdx.get(label[i]);
+      m[i] = fi === undefined ? 1 : Math.min(255, 2 + fi);
+    }
+    return m;
+  };
 
   // ---- 3. Oriented rectangle per face (PCA of its pixels) ----
   const rects: OrientedRect[] = faces.map((c) => {
@@ -480,6 +519,119 @@ export function analyzeImage(
   const refArea = faces.reduce((mx, c) => Math.max(mx, c.area), 0);
   const maxD = MAX_PIP_TILE_FRACTION * Math.sqrt(refArea);
 
+  /**
+   * Erodes a pip mask once (0 = pip pixel) and turns its connected regions into
+   * blobs. The grid covers image pixels [bx0, bx0 + bw) x [by0, by0 + bh).
+   */
+  const extractBlobs = (
+    grid: Uint8Array,
+    bw: number,
+    bh: number,
+    bx0: number,
+    by0: number,
+    tileIdx: number,
+    blobs: Blob[],
+  ): void => {
+    // One step of erosion breaks thin bridges between a pip and the divider bar.
+    const er = new Uint8Array(bw * bh).fill(1);
+    for (let y = 1; y < bh - 1; y++)
+      for (let x = 1; x < bw - 1; x++) {
+        const q = y * bw + x;
+        if (grid[q]) continue;
+        if (
+          !grid[q - 1] &&
+          !grid[q + 1] &&
+          !grid[q - bw] &&
+          !grid[q + bw] &&
+          !grid[q - bw - 1] &&
+          !grid[q - bw + 1] &&
+          !grid[q + bw - 1] &&
+          !grid[q + bw + 1]
+        )
+          er[q] = 0;
+      }
+    const st = new Int32Array(bw * bh);
+    for (let q0 = 0; q0 < bw * bh; q0++) {
+      if (er[q0] !== 0) continue;
+      er[q0] = 3;
+      let sp = 0;
+      st[sp++] = q0;
+      let a = 0;
+      let hx0 = bw;
+      let hx1 = -1;
+      let hy0 = bh;
+      let hy1 = -1;
+      let sx = 0;
+      let sy = 0;
+      let sxx = 0;
+      let syy = 0;
+      let sxy = 0;
+      const px: number[] = [];
+      while (sp) {
+        const q = st[--sp];
+        const x = q % bw;
+        const y = (q - x) / bw;
+        px.push((by0 + y) * W + bx0 + x);
+        a++;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+        if (x < hx0) hx0 = x;
+        if (x > hx1) hx1 = x;
+        if (y < hy0) hy0 = y;
+        if (y > hy1) hy1 = y;
+        if (x > 0 && er[q - 1] === 0) {
+          er[q - 1] = 3;
+          st[sp++] = q - 1;
+        }
+        if (x < bw - 1 && er[q + 1] === 0) {
+          er[q + 1] = 3;
+          st[sp++] = q + 1;
+        }
+        if (y > 0 && er[q - bw] === 0) {
+          er[q - bw] = 3;
+          st[sp++] = q - bw;
+        }
+        if (y < bh - 1 && er[q + bw] === 0) {
+          er[q + bw] = 3;
+          st[sp++] = q + bw;
+        }
+      }
+      if (a < MIN_PIP_AREA) continue;
+      const w2 = hx1 - hx0 + 1;
+      const h2 = hy1 - hy0 + 1;
+      const cx = sx / a;
+      const cy = sy / a;
+      // Central second moments -> principal axis and the two extents.
+      const cxx = sxx / a - cx * cx;
+      const cyy = syy / a - cy * cy;
+      const cxy = sxy / a - cx * cy;
+      const th = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+      const ux = Math.cos(th);
+      const uy = Math.sin(th);
+      const varU = cxx * ux * ux + 2 * cxy * ux * uy + cyy * uy * uy;
+      const varV = cxx * uy * uy - 2 * cxy * ux * uy + cyy * ux * ux;
+      blobs.push({
+        tileIdx,
+        cx: bx0 + cx,
+        cy: by0 + cy,
+        a,
+        d: Math.max(w2, h2) + 2, // +2 undoes the erosion
+        aspect: w2 / h2,
+        fill: a / (w2 * h2),
+        maxD,
+        ux,
+        uy,
+        // Full extent of a uniform distribution with this variance.
+        majorExtent: 2 * Math.sqrt(Math.max(0, 3 * varU)),
+        minorExtent: 2 * Math.sqrt(Math.max(0, 3 * varV)),
+        px: Int32Array.from(px),
+      });
+    }
+  };
+
   const collectBlobs = (margin: number): Blob[] => {
     const blobs: Blob[] = [];
     rects.forEach((R, tileIdx) => {
@@ -513,104 +665,7 @@ export function analyzeImage(
           if (c.meanV - V[gi] > PIP_DARKER_BY || Sat[gi] > PIP_MAX_SAT)
             grid[y * bw + x] = 0;
         }
-      // One step of erosion breaks thin bridges between a pip and the divider bar.
-      const er = new Uint8Array(bw * bh).fill(1);
-      for (let y = 1; y < bh - 1; y++)
-        for (let x = 1; x < bw - 1; x++) {
-          const q = y * bw + x;
-          if (grid[q]) continue;
-          if (
-            !grid[q - 1] &&
-            !grid[q + 1] &&
-            !grid[q - bw] &&
-            !grid[q + bw] &&
-            !grid[q - bw - 1] &&
-            !grid[q - bw + 1] &&
-            !grid[q + bw - 1] &&
-            !grid[q + bw + 1]
-          )
-            er[q] = 0;
-        }
-      const st = new Int32Array(bw * bh);
-      for (let q0 = 0; q0 < bw * bh; q0++) {
-        if (er[q0] !== 0) continue;
-        er[q0] = 3;
-        let sp = 0;
-        st[sp++] = q0;
-        let a = 0;
-        let hx0 = bw;
-        let hx1 = -1;
-        let hy0 = bh;
-        let hy1 = -1;
-        let sx = 0;
-        let sy = 0;
-        let sxx = 0;
-        let syy = 0;
-        let sxy = 0;
-        const px: number[] = [];
-        while (sp) {
-          const q = st[--sp];
-          const x = q % bw;
-          const y = (q - x) / bw;
-          px.push((by0 + y) * W + bx0 + x);
-          a++;
-          sx += x;
-          sy += y;
-          sxx += x * x;
-          syy += y * y;
-          sxy += x * y;
-          if (x < hx0) hx0 = x;
-          if (x > hx1) hx1 = x;
-          if (y < hy0) hy0 = y;
-          if (y > hy1) hy1 = y;
-          if (x > 0 && er[q - 1] === 0) {
-            er[q - 1] = 3;
-            st[sp++] = q - 1;
-          }
-          if (x < bw - 1 && er[q + 1] === 0) {
-            er[q + 1] = 3;
-            st[sp++] = q + 1;
-          }
-          if (y > 0 && er[q - bw] === 0) {
-            er[q - bw] = 3;
-            st[sp++] = q - bw;
-          }
-          if (y < bh - 1 && er[q + bw] === 0) {
-            er[q + bw] = 3;
-            st[sp++] = q + bw;
-          }
-        }
-        if (a < MIN_PIP_AREA) continue;
-        const w2 = hx1 - hx0 + 1;
-        const h2 = hy1 - hy0 + 1;
-        const cx = sx / a;
-        const cy = sy / a;
-        // Central second moments -> principal axis and the two extents.
-        const cxx = sxx / a - cx * cx;
-        const cyy = syy / a - cy * cy;
-        const cxy = sxy / a - cx * cy;
-        const th = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
-        const ux = Math.cos(th);
-        const uy = Math.sin(th);
-        const varU = cxx * ux * ux + 2 * cxy * ux * uy + cyy * uy * uy;
-        const varV = cxx * uy * uy - 2 * cxy * ux * uy + cyy * ux * ux;
-        blobs.push({
-          tileIdx,
-          cx: bx0 + cx,
-          cy: by0 + cy,
-          a,
-          d: Math.max(w2, h2) + 2, // +2 undoes the erosion
-          aspect: w2 / h2,
-          fill: a / (w2 * h2),
-          maxD,
-          ux,
-          uy,
-          // Full extent of a uniform distribution with this variance.
-          majorExtent: 2 * Math.sqrt(Math.max(0, 3 * varU)),
-          minorExtent: 2 * Math.sqrt(Math.max(0, 3 * varV)),
-          px: Int32Array.from(px),
-        });
-      }
+      extractBlobs(grid, bw, bh, bx0, by0, tileIdx, blobs);
     });
     return blobs;
   };
@@ -634,18 +689,113 @@ export function analyzeImage(
       verdict,
     });
   };
+  const isSinglePip = (b: Blob): boolean =>
+    b.d <= b.maxD &&
+    b.aspect >= MIN_PIP_ASPECT &&
+    b.aspect <= MAX_PIP_ASPECT && // rejects the divider bar
+    b.fill >= MIN_PIP_FILL; // circle ~ 0.785
+
+  /**
+   * Re-thresholds one failed blob at the midpoint between its face and its own
+   * darkest pixels. Big dark pips (purple, black) are recessed and shade the face
+   * between them, and that shading is darker than the fixed PIP_DARKER_BY margin, so
+   * a whole grid of them thresholds into one blob. Halfway down to the pips' own
+   * darkness the shading drops out and the pips come apart. Strongly coloured
+   * pixels are kept regardless, so bright orange / yellow pips survive. Returns null
+   * when the blob is not much darker than the margin (pale pips: nothing to gain).
+   */
+  const rethreshold = (b: Blob): Blob[] | null => {
+    const faceV = rects[b.tileIdx].c.meanV;
+    const vals = Array.from(b.px, (i) => V[i]).sort((p, q) => p - q);
+    const darkV = vals[Math.floor(vals.length * RETHRESHOLD_DARK_PERCENTILE)];
+    if (faceV - darkV < RETHRESHOLD_MIN_DEPTH * PIP_DARKER_BY) return null;
+    const T = (faceV + darkV) / 2;
+    let x0 = W;
+    let y0 = H;
+    let x1 = -1;
+    let y1 = -1;
+    for (const i of b.px) {
+      const x = i % W;
+      const y = (i - x) / W;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    // The blob's pixels are eroded; grow the box by 2 so the new mask can use the
+    // original pip pixels again (and keep a 1px border of background).
+    x0 = Math.max(0, x0 - 2);
+    y0 = Math.max(0, y0 - 2);
+    x1 = Math.min(W - 1, x1 + 2);
+    y1 = Math.min(H - 1, y1 + 2);
+    const bw = x1 - x0 + 1;
+    const bh = y1 - y0 + 1;
+    const inBlob = new Uint8Array(bw * bh);
+    for (const i of b.px) {
+      const x = i % W;
+      const y = (i - x) / W;
+      inBlob[(y - y0) * bw + (x - x0)] = 1;
+    }
+    const grid = new Uint8Array(bw * bh).fill(1);
+    for (let y = 1; y < bh - 1; y++)
+      for (let x = 1; x < bw - 1; x++) {
+        const q = y * bw + x;
+        // Within one pixel of the (eroded) blob, i.e. the blob before erosion.
+        if (
+          !(
+            inBlob[q] ||
+            inBlob[q - 1] ||
+            inBlob[q + 1] ||
+            inBlob[q - bw] ||
+            inBlob[q + bw] ||
+            inBlob[q - bw - 1] ||
+            inBlob[q - bw + 1] ||
+            inBlob[q + bw - 1] ||
+            inBlob[q + bw + 1]
+          )
+        )
+          continue;
+        const gi = (y0 + y) * W + x0 + x;
+        if (V[gi] < T || Sat[gi] > RETHRESHOLD_SAT) grid[q] = 0;
+      }
+    const parts: Blob[] = [];
+    extractBlobs(grid, bw, bh, x0, y0, b.tileIdx, parts);
+    if (!parts.length) return null;
+    // Only worth it if the blob actually came apart into something pip-like.
+    if (!parts.some(isSinglePip)) return null;
+    // Real pips keep most of the blob when its shading drops out (measured 0.62+,
+    // including a pip touching the divider bar). The dark crevice where four tile
+    // corners meet is an X of gap lines with a darker diamond in the middle, and only
+    // that diamond survives (0.2-0.5): it would otherwise become a pip.
+    const kept = parts.reduce((t, p) => t + p.a, 0);
+    if (kept < RETHRESHOLD_MIN_KEPT * b.a) return null;
+    return parts;
+  };
+
+  /**
+   * Pips placed by splitting a merged blob by its area. Only these face the
+   * enclosure test in step 5: it is the one path that turns a shapeless dark patch
+   * (a crevice between tile corners, wood grain) into pips. Round pips are trusted,
+   * because on packed tiles the face between pips is too broken up to prove anything.
+   */
+  const inferred = new WeakSet<Pip>();
   const findPips = (margin: number): Pip[] => {
     const blobs = collectBlobs(margin);
     debugBlobs = [];
     const single: Blob[] = [];
     const rest: Blob[] = [];
     for (const b of blobs) {
-      const isPip =
-        b.d <= b.maxD &&
-        b.aspect >= MIN_PIP_ASPECT &&
-        b.aspect <= MAX_PIP_ASPECT && // rejects the divider bar
-        b.fill >= MIN_PIP_FILL; // circle ~ 0.785
-      (isPip ? single : rest).push(b);
+      if (isSinglePip(b)) {
+        single.push(b);
+        continue;
+      }
+      const parts = rethreshold(b);
+      if (!parts) {
+        rest.push(b);
+        continue;
+      }
+      note(b, `rethreshold:${parts.length}`);
+      for (const p of parts) (isSinglePip(p) ? single : rest).push(p);
     }
     const out: Pip[] = single.map((b) => ({
       x: b.cx,
@@ -653,6 +803,10 @@ export function analyzeImage(
       r: b.d / 2,
       tile: b.tileIdx,
     }));
+    const pushInferred = (p: Pip): void => {
+      inferred.add(p);
+      out.push(p);
+    };
     for (const b of single) note(b, 'pip');
     if (!single.length) {
       for (const b of rest) note(b, 'rejected:no-calibration');
@@ -737,7 +891,7 @@ export function analyzeImage(
         // Looks like a 2x2 clump rather than a line: spread on both axes.
         for (const su of [-0.25, 0.25])
           for (const sv of [-0.25, 0.25])
-            out.push({
+            pushInferred({
               x: b.cx + su * b.majorExtent * b.ux + sv * b.minorExtent * vx,
               y: b.cy + su * b.majorExtent * b.uy + sv * b.minorExtent * vy,
               r: singleR,
@@ -747,7 +901,7 @@ export function analyzeImage(
         const len = Math.max(b.majorExtent, singleD * k * 0.8);
         for (let i = 0; i < k; i++) {
           const t = (-0.5 + (2 * i + 1) / (2 * k)) * len;
-          out.push({
+          pushInferred({
             x: b.cx + t * b.ux,
             y: b.cy + t * b.uy,
             r: singleR,
@@ -782,6 +936,34 @@ export function analyzeImage(
     }
   }
 
+  // A pip is a hole printed in a face. A dark gap where tile corners meet, or a knot
+  // in the table inside a search box that a merged pair of tiles has stretched over
+  // bare wood, lies outside every face instead. Merged-split pips must have their centre
+  // inside a face once its holes are filled (after a small closing, so a pip that
+  // breaks the face's outline at the tile edge still counts as enclosed).
+  // Pips guessed from a merged blob are spread evenly along it, so where an
+  // overlapping search box (a neighbouring tile's margin) saw the same pips cleanly
+  // they do not line up closely enough for dedupe(). The clean sighting wins.
+  {
+    const seen = pips.filter((p) => !inferred.has(p));
+    pips = pips.filter(
+      (p) =>
+        !inferred.has(p) ||
+        !seen.some(
+          (q) => Math.hypot(p.x - q.x, p.y - q.y) < INFERRED_OVERLAP_RADII * Math.max(p.r, q.r),
+        ),
+    );
+  }
+  if (pips.length) {
+    const filled = filledFaces(faces, label, W, H, Math.round(medianOf(pips) * FILL_CLOSE_DIAMETERS));
+    pips = pips.filter((p) => {
+      if (!inferred.has(p)) return true;
+      const x = Math.min(W - 1, Math.max(0, Math.round(p.x)));
+      const y = Math.min(H - 1, Math.max(0, Math.round(p.y)));
+      return filled[y * W + x] === 1;
+    });
+  }
+
   // Pips across the photo are about one size; drop outliers (glare specks, chips).
   let medianD = 12;
   if (pips.length >= 3) {
@@ -802,7 +984,12 @@ export function analyzeImage(
       tiles,
       medianD,
       whiteThreshold: WHITE,
-      debug: { blobs: debugBlobs, singleArea: debugSingleArea, singleR: debugSingleR },
+      debug: {
+        blobs: debugBlobs,
+        singleArea: debugSingleArea,
+        singleR: debugSingleR,
+        faceMap: buildFaceMap(),
+      },
     };
   }
   return { pips, tiles, medianD, whiteThreshold: WHITE };
@@ -943,6 +1130,124 @@ function coreSplit(
     }
   }
   return out.length ? out : null;
+}
+
+function medianOf(pips: readonly Pip[]): number {
+  return median(pips.map((p) => p.r * 2));
+}
+
+/**
+ * 3-4 chamfer distance (in 1/3 px) from every pixel to the nearest pixel where
+ * `src` is 0, over a w x h grid. Pixels on the grid border count as next to 0 only
+ * if `borderIsZero`.
+ */
+function chamfer(src: Uint8Array, w: number, h: number, borderIsZero: boolean): Int32Array {
+  const INF = 1 << 28;
+  const d = new Int32Array(w * h);
+  for (let i = 0; i < w * h; i++) d[i] = src[i] ? INF : 0;
+  const edge = borderIsZero ? 0 : INF;
+  const at = (x: number, y: number): number =>
+    x < 0 || y < 0 || x >= w || y >= h ? edge : d[y * w + x];
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const q = y * w + x;
+      if (!d[q]) continue;
+      d[q] = Math.min(d[q], at(x - 1, y) + 3, at(x, y - 1) + 3, at(x - 1, y - 1) + 4, at(x + 1, y - 1) + 4);
+    }
+  for (let y = h - 1; y >= 0; y--)
+    for (let x = w - 1; x >= 0; x--) {
+      const q = y * w + x;
+      if (!d[q]) continue;
+      d[q] = Math.min(d[q], at(x + 1, y) + 3, at(x, y + 1) + 3, at(x + 1, y + 1) + 4, at(x - 1, y + 1) + 4);
+    }
+  return d;
+}
+
+/**
+ * 1 for every pixel inside some face with its holes (pips, divider bar) filled. Each
+ * face is closed by `close` px first. Holes are background not reachable from the
+ * face's padded bounding box, except across the photo's own edge: a face clipped by
+ * the frame keeps its clipped pips enclosed.
+ */
+function filledFaces(
+  faces: readonly Component[],
+  label: Int32Array,
+  W: number,
+  H: number,
+  close: number,
+): Uint8Array {
+  const out = new Uint8Array(W * H);
+  const pad = close + 2;
+  for (const c of faces) {
+    const x0 = c.minX - pad;
+    const y0 = c.minY - pad;
+    const w = c.maxX - c.minX + 1 + 2 * pad;
+    const h = c.maxY - c.minY + 1 + 2 * pad;
+    const m = new Uint8Array(w * h);
+    for (let y = Math.max(0, c.minY); y <= c.maxY; y++)
+      for (let x = c.minX; x <= c.maxX; x++)
+        if (label[y * W + x] === c.id) m[(y - y0) * w + (x - x0)] = 1;
+    // Closing: dilate (distance to face <= close), then erode back.
+    const inv = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) inv[i] = m[i] ? 0 : 1;
+    const toFace = chamfer(inv, w, h, false);
+    const dil = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) dil[i] = toFace[i] <= 3 * close ? 1 : 0;
+    const toBg = chamfer(dil, w, h, false);
+    const closed = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) closed[i] = toBg[i] > 3 * close ? 1 : 0;
+    // Flood the background from the box border, but not from outside the photo.
+    const reached = new Uint8Array(w * h);
+    const st = new Int32Array(w * h);
+    let sp = 0;
+    const seed = (x: number, y: number): void => {
+      const gx = x + x0;
+      const gy = y + y0;
+      if (gx < 0 || gy < 0 || gx >= W || gy >= H) return;
+      const q = y * w + x;
+      if (closed[q] || reached[q]) return;
+      reached[q] = 1;
+      st[sp++] = q;
+    };
+    for (let x = 0; x < w; x++) {
+      seed(x, 0);
+      seed(x, h - 1);
+    }
+    for (let y = 0; y < h; y++) {
+      seed(0, y);
+      seed(w - 1, y);
+    }
+    // Pixels outside the photo are walls, so a box clipped by the frame still seeds
+    // from just inside it where the face does not reach the edge.
+    for (let x = 0; x < w; x++) {
+      if (y0 < 0) seed(x, -y0);
+      if (y0 + h > H) seed(x, H - 1 - y0);
+    }
+    for (let y = 0; y < h; y++) {
+      if (x0 < 0) seed(-x0, y);
+      if (x0 + w > W) seed(W - 1 - x0, y);
+    }
+    while (sp) {
+      const q = st[--sp];
+      const x = q % w;
+      const y = (q - x) / w;
+      for (const [nx, ny] of [
+        [x - 1, y],
+        [x + 1, y],
+        [x, y - 1],
+        [x, y + 1],
+      ])
+        if (nx >= 0 && ny >= 0 && nx < w && ny < h) seed(nx, ny);
+    }
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const gx = x + x0;
+        const gy = y + y0;
+        if (gx < 0 || gy < 0 || gx >= W || gy >= H) continue;
+        if (!reached[y * w + x]) out[gy * W + gx] = 1;
+      }
+  }
+  return out;
 }
 
 /**

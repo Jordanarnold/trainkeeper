@@ -48,6 +48,12 @@ const PHOTOS = [
     note: 'six tiles in a staircase on bare wood',
     expected: 12,
   },
+  {
+    file: 'whiteset-11tiles-expect145.png',
+    tiles: '15|15 4|3 1|1 6|15 2|0 0|8 11|5 1|9 9|11 11|4 4|10',
+    note: 'newer white set: big dark recessed pips with shaded gaps, pips touching the divider, dark crevices where tile corners meet',
+    expected: 145,
+  },
 ] as const;
 
 describe('analyzeImage on photos of the real set', () => {
