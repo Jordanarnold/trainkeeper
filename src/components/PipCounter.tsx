@@ -9,10 +9,13 @@ import {
 } from 'react';
 import {
   analyzeImage,
+  assignToDominoes,
+  halfOutline,
   loadImageToCanvasSize,
   DEFAULT_WHITE_THRESHOLD,
   WHITE_THRESHOLD_FLOOR,
   WHITE_THRESHOLD_CEILING,
+  type Domino,
   type Pip,
   type Tile,
 } from '../vision/pipCounter.ts';
@@ -29,6 +32,16 @@ export type PipCounterProps = {
 
 const MAX_DIM = 1200;
 
+/** A half whose pips do not sit where its number's layout puts them. */
+type Flag = {
+  /** `${domino index}:${side}`, stable until the next analysis. */
+  key: string;
+  count: number;
+  suggestion: number | null;
+  /** The count the user accepted for this half, if they did. */
+  accepted: number | null;
+};
+
 function cssColor(el: Element | null, name: string, fallback: string): string {
   if (!el) return fallback;
   const v = getComputedStyle(el).getPropertyValue(name).trim();
@@ -44,6 +57,13 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
   // a React render; only the summary numbers below are state.
   const pipsRef = useRef<Pip[]>([]);
   const tilesRef = useRef<Tile[]>([]);
+  /** Tiles found by their divider bar (frames only; pips are re-assigned per render). */
+  const dominoesRef = useRef<Domino[]>([]);
+  /**
+   * Suggestions the user accepted, by flag key, with the pip count the half had at
+   * the time: a hand correction that changes that half's count voids the acceptance.
+   */
+  const acceptedRef = useRef(new Map<string, { count: number; value: number }>());
   const medianDRef = useRef(12);
   const imageDataRef = useRef<ImageData | null>(null);
   const whiteRef = useRef(DEFAULT_WHITE_THRESHOLD);
@@ -55,6 +75,7 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
   const [status, setStatus] = useState('');
   const [dims, setDims] = useState('');
   const [white, setWhite] = useState(DEFAULT_WHITE_THRESHOLD);
+  const [flags, setFlags] = useState<Flag[]>([]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -78,34 +99,88 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
     octx.clearRect(0, 0, W, H);
     const lw = Math.max(2, W / 400);
 
-    const counts = tiles.map(() => 0);
-    for (const p of pips) if (p.tile != null && counts[p.tile] !== undefined) counts[p.tile]++;
-    const shown = tiles
-      .map((t, i) => ({ t, count: counts[i] }))
-      .filter((e) => e.count > 0);
-
     const tileColor = cssColor(overlay, '--tile', '#2f6fd0');
     const pipColor = cssColor(overlay, '--pip', '#18a558');
-
-    octx.lineWidth = lw;
-    octx.strokeStyle = tileColor;
+    const flagColor = cssColor(overlay, '--flag', '#e08a00');
     const fs = Math.max(14, Math.round(medianD * 1.3));
     octx.font = `bold ${fs}px -apple-system, system-ui, sans-serif`;
     octx.textBaseline = 'top';
+    octx.lineWidth = lw;
+
+    const label = (text: string, x: number, y: number, bg: string) => {
+      const tw = octx.measureText(text).width;
+      octx.fillStyle = bg;
+      octx.fillRect(x, y - fs * 1.25, tw + fs * 0.6, fs * 1.25);
+      octx.fillStyle = '#fff';
+      octx.fillText(text, x + fs * 0.3, y - fs * 1.12);
+    };
+    const path = (pts: [number, number][]) => {
+      octx.beginPath();
+      pts.forEach(([x, y], i) => (i ? octx.lineTo(x, y) : octx.moveTo(x, y)));
+      octx.closePath();
+    };
+
+    // Tiles found by their bar: each outlined on its own, even where touching tiles
+    // merge into one white face. Pips are re-assigned on every render, so a hand
+    // correction re-checks its half.
+    const doms = assignToDominoes(dominoesRef.current, pips, W, H);
+    const inDomino = new Set<number>();
+    for (const d of doms) for (const h of d.halves) for (const i of h) inDomino.add(i);
+    const accepted = acceptedRef.current;
+    const nextFlags: Flag[] = [];
+    let adjust = 0;
+    const tileTotals: number[] = [];
+    doms.forEach((d, di) => {
+      let tileTotal = d.halves[0].length + d.halves[1].length;
+      for (const side of [0, 1] as const) {
+        const c = d.checks[side];
+        if (!c || c.fits) continue;
+        const key = `${di}:${side}`;
+        const acc = accepted.get(key);
+        const value = acc && acc.count === c.count ? acc.value : null;
+        if (value != null) {
+          adjust += value - c.count;
+          tileTotal += value - c.count;
+        }
+        nextFlags.push({ key, count: c.count, suggestion: c.suggestion, accepted: value });
+        // Amber half, labelled with the suggestion (or "?").
+        const half = halfOutline(d, side);
+        path(half);
+        octx.globalAlpha = value != null ? 0.12 : 0.22;
+        octx.fillStyle = flagColor;
+        octx.fill();
+        octx.globalAlpha = 1;
+        octx.strokeStyle = flagColor;
+        octx.stroke();
+        const mx = half.reduce((t, [x]) => t + x, 0) / 4;
+        const my = half.reduce((t, [, y]) => t + y, 0) / 4;
+        const text = value != null ? `=${value}` : c.suggestion != null ? `${c.suggestion}?` : '?';
+        label(text, mx - fs * 0.6, my + fs * 0.6, flagColor);
+      }
+      tileTotals.push(tileTotal);
+      const outline = halfOutline(d);
+      path(outline);
+      octx.strokeStyle = tileColor;
+      octx.stroke();
+      const top = outline.reduce((a, b) => (b[1] < a[1] ? b : a));
+      label(String(tileTotal), top[0] - fs * 0.5, top[1] - lw, tileColor);
+    });
+
+    // Faces whose bar was not found (or no bars at all): the face box, as before.
+    const counts = tiles.map(() => 0);
+    pips.forEach((p, i) => {
+      if (!inDomino.has(i) && p.tile != null && counts[p.tile] !== undefined) counts[p.tile]++;
+    });
+    const shown = tiles.map((t, i) => ({ t, count: counts[i] })).filter((e) => e.count > 0);
+    octx.strokeStyle = tileColor;
     for (const { t, count } of shown) {
       const pad = lw * 2;
       const x = t.minX - pad;
       const y = t.minY - pad;
-      const w = t.maxX - t.minX + 2 * pad;
-      const h = t.maxY - t.minY + 2 * pad;
-      octx.strokeRect(x, y, w, h);
-      const s = String(count);
-      const tw = octx.measureText(s).width;
-      octx.fillStyle = tileColor;
-      octx.fillRect(x, y - fs * 1.25, tw + fs * 0.6, fs * 1.25);
-      octx.fillStyle = '#fff';
-      octx.fillText(s, x + fs * 0.3, y - fs * 1.12);
+      octx.strokeRect(x, y, t.maxX - t.minX + 2 * pad, t.maxY - t.minY + 2 * pad);
+      label(String(count), x, y, tileColor);
     }
+
     octx.strokeStyle = pipColor;
     for (const p of pips) {
       octx.beginPath();
@@ -113,12 +188,14 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
       octx.stroke();
     }
 
-    setTotal(pips.length);
+    setTotal(pips.length + adjust);
+    setFlags(nextFlags);
+    const groups = [...tileTotals, ...shown.map((e) => e.count)];
     const loose = pips.filter((p) => p.tile == null).length;
     setMetaGroups(
-      shown.length
-        ? `${shown.length} tile face${shown.length === 1 ? '' : 's'}: ` +
-            `${shown.map((e) => e.count).join(' + ')}` +
+      groups.length
+        ? `${groups.length} tile${groups.length === 1 ? '' : 's'}: ` +
+            `${groups.join(' + ')}` +
             (loose ? ` (+${loose} added by hand)` : '')
         : pips.length
           ? ''
@@ -143,6 +220,8 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
       }
       pipsRef.current = res.pips;
       tilesRef.current = res.tiles;
+      dominoesRef.current = res.dominoes;
+      acceptedRef.current = new Map();
       medianDRef.current = res.medianD;
       render();
     },
@@ -236,6 +315,16 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
     [render],
   );
 
+  // ---------- Flagged halves ----------
+  const setAccepted = useCallback(
+    (f: Flag, value: number | null) => {
+      if (value == null) acceptedRef.current.delete(f.key);
+      else acceptedRef.current.set(f.key, { count: f.count, value });
+      render();
+    },
+    [render],
+  );
+
   // ---------- Modal housekeeping ----------
   useEffect(() => {
     const prev = document.body.style.overflow;
@@ -289,6 +378,43 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
         {status}
       </div>
 
+      {flags.length > 0 && (
+        <ul className="pc-flags" aria-label="Halves to check">
+          {flags.map((f) => (
+            <li key={f.key}>
+              <span className="pc-flag-dot" aria-hidden="true" />
+              <span className="pc-flag-text">
+                {f.accepted != null ? (
+                  <>
+                    Counted as <b>{f.accepted}</b> (found {f.count})
+                  </>
+                ) : f.suggestion != null ? (
+                  <>
+                    Found {f.count} on a half that looks like <b>{f.suggestion}</b>
+                  </>
+                ) : (
+                  <>
+                    {f.count} {f.count === 1 ? 'pip' : 'pips'} on a half that matches no
+                    layout. Check it.
+                  </>
+                )}
+              </span>
+              {f.accepted != null ? (
+                <button type="button" className="pc-flag-btn pc-quiet" onClick={() => setAccepted(f, null)}>
+                  Undo
+                </button>
+              ) : (
+                f.suggestion != null && (
+                  <button type="button" className="pc-flag-btn" onClick={() => setAccepted(f, f.suggestion)}>
+                    Count {f.suggestion}
+                  </button>
+                )
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
       <div className="pc-row">
         <label className="pc-btn">
           Take photo
@@ -324,9 +450,10 @@ export default function PipCounter({ onUse, onClose, title }: PipCounterProps) {
       </div>
 
       <p className="pc-hint">
-        Each counted pip gets a <kbd>green ring</kbd>; each <em>tile face</em> is boxed with its
-        count. Tap a ring to remove a false pip, tap a bare pip to add it. The total updates as you
-        correct.
+        Each counted pip gets a <kbd>green ring</kbd>; each <em>tile</em> is outlined with its
+        count. A half shaded <mark>amber</mark> doesn&rsquo;t match its number&rsquo;s layout: accept
+        the suggestion, or tap to fix it. Tap a ring to remove a false pip, tap a bare pip to add
+        it. The total updates as you correct.
       </p>
 
       <div className="pc-footer">

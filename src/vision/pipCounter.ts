@@ -82,9 +82,21 @@
  *     divider bar they fall on). Nothing here cross-checks count against colour yet;
  *     this only exposes the data.
  *
+ *  7. Dominoes from divider bars. Every tile has one near-black bar, which gives its
+ *     centre, axes and size even where touching tiles merge into one white face
+ *     (the gap between tiles is long and thin too, but shadowed table, not black).
+ *     Pips go to the nearest tile's half, an undersized dot outside every tile is
+ *     dropped, and each fully visible half is checked against the set's layout for
+ *     its count (layouts.ts). A half that does not fit is reported, with the count
+ *     whose layout fits but for one pip; the total is never changed here.
+ *
  * The caller owns rendering and any hand corrections; this module only reports what
  * it found.
  */
+
+import { checkHalf, type HalfCheck } from './layouts.ts';
+
+export type { HalfCheck } from './layouts.ts';
 
 export interface Pip {
   x: number;
@@ -152,9 +164,38 @@ export interface BlobDebug {
   verdict: string;
 }
 
+/**
+ * One physical domino, found from its divider bar. The bar gives the tile's centre,
+ * its axes and its scale, which holds even where touching tiles merge into one face.
+ */
+export interface Domino {
+  /** Centre of the divider bar (= centre of the tile). */
+  cx: number;
+  cy: number;
+  /** Unit vector along the bar (across the tile). The long axis is (-uy, ux). */
+  ux: number;
+  uy: number;
+  /** Length of the divider bar in pixels. */
+  barLength: number;
+  /**
+   * Tile size unit in pixels: the median bar length of the photo (every tile is the
+   * same size, and one bar can measure short). Extents are multiples of this.
+   */
+  scale: number;
+  /** Indices into `pips` for each half: [side where v < 0, side where v > 0]. */
+  halves: [number[], number[]];
+  /**
+   * Each half checked against the set's layout for its count; null for a half that
+   * runs off the photo, whose pips cannot all be seen.
+   */
+  checks: [HalfCheck | null, HalfCheck | null];
+}
+
 export interface AnalyzeResult {
   pips: Pip[];
   tiles: Tile[];
+  /** Tiles found by their divider bar; a tile whose bar was not found is absent. */
+  dominoes: Domino[];
   /** Median pip diameter in pixels; used for hit-testing and overlay sizing. */
   medianD: number;
   /** The whiteness threshold actually used (differs from the input under `autoWhite`). */
@@ -333,7 +374,7 @@ export function analyzeImage(
   const H = image.height;
   const N = W * H;
   if (N <= 0)
-    return { pips: [], tiles: [], medianD: 12, whiteThreshold: opts.whiteThreshold };
+    return { pips: [], tiles: [], dominoes: [], medianD: 12, whiteThreshold: opts.whiteThreshold };
 
   const data = image.data;
 
@@ -802,9 +843,13 @@ export function analyzeImage(
    * because on packed tiles the face between pips is too broken up to prove anything.
    */
   const inferred = new WeakSet<Pip>();
+  /** Non-pip blobs of the latest pass, before and after re-thresholding: bar candidates. */
+  let lastRest: Blob[] = [];
   const findPips = (margin: number): Pip[] => {
     const blobs = collectBlobs(margin);
     debugBlobs = [];
+    lastRest = [];
+    const barCandidates: Blob[] = [];
     const single: Blob[] = [];
     const rest: Blob[] = [];
     for (const b of blobs) {
@@ -818,8 +863,12 @@ export function analyzeImage(
         continue;
       }
       note(b, `rethreshold:${parts.length}`);
+      // The blob itself stays a bar candidate: a divider bar's darkness varies along
+      // its length, so re-thresholding can chop it into a stub and specks.
+      barCandidates.push(b);
       for (const p of parts) (isSinglePip(p) ? single : rest).push(p);
     }
+    lastRest = barCandidates.concat(rest);
     const out: Pip[] = single.map((b) => ({
       x: b.cx,
       y: b.cy,
@@ -977,8 +1026,10 @@ export function analyzeImage(
         ),
     );
   }
+  const filled = pips.length
+    ? filledFaces(faces, label, W, H, Math.round(medianOf(pips) * FILL_CLOSE_DIAMETERS))
+    : new Uint8Array(N);
   if (pips.length) {
-    const filled = filledFaces(faces, label, W, H, Math.round(medianOf(pips) * FILL_CLOSE_DIAMETERS));
     pips = pips.filter((p) => {
       if (!inferred.has(p)) return true;
       const x = Math.min(W - 1, Math.max(0, Math.round(p.x)));
@@ -998,6 +1049,44 @@ export function analyzeImage(
     medianD = pips[0].r * 2;
   }
 
+  // ---- 6a. Dominoes from divider bars ----
+  // A divider bar is printed black; the gap between two touching tiles is long and
+  // thin too, but it is shadowed table, half as bright as the face (measured: bars at
+  // most 0.2 of their face's brightness, gaps 0.5).
+  const isDarkAsBar = (b: Blob): boolean => {
+    let sv = 0;
+    for (const i of b.px) sv += V[i];
+    return sv / b.px.length < BAR_MAX_BRIGHTNESS * rects[b.tileIdx].c.meanV;
+  };
+  let dominoes = findDominoes(lastRest, pips, medianD, isDarkAsBar, W, H);
+
+  // A dot beside a domino is not a pip. Drop an undersized pip that lies in no
+  // domino, on a face where a bar was found. Normal-sized pips outside every domino
+  // stay: they belong to a tile whose bar was missed (often one merged into the same
+  // face as a tile whose bar was found), and there the dominoes vouch for nothing.
+  if (dominoes.length) {
+    const inDomino = new Uint8Array(pips.length);
+    for (const d of dominoes) for (const h of d.halves) for (const i of h) inDomino[i] = 1;
+    const faceHasBar = rects.map((R) =>
+      dominoes.some((d) => {
+        const pu = (d.cx - R.mx) * R.ux + (d.cy - R.my) * R.uy;
+        const pv = (d.cx - R.mx) * R.vx + (d.cy - R.my) * R.vy;
+        return pu >= R.u0 && pu <= R.u1 && pv >= R.v0 && pv <= R.v1;
+      }),
+    );
+    const kept = pips.filter(
+      (p, i) =>
+        inDomino[i] ||
+        p.tile == null ||
+        !faceHasBar[p.tile] ||
+        p.r * 2 >= STRAY_MAX_SIZE_RATIO * medianD,
+    );
+    if (kept.length !== pips.length) {
+      pips = kept;
+      dominoes = findDominoes(lastRest, pips, medianD, isDarkAsBar, W, H);
+    }
+  }
+
   // ---- 6. Per-tile (and per-half) pip colour ----
   measureTileColours(tiles, pips, rects, faces, data, V, Sat, W, H);
 
@@ -1005,6 +1094,7 @@ export function analyzeImage(
     return {
       pips,
       tiles,
+      dominoes,
       medianD,
       whiteThreshold: WHITE,
       debug: {
@@ -1015,7 +1105,237 @@ export function analyzeImage(
       },
     };
   }
-  return { pips, tiles, medianD, whiteThreshold: WHITE };
+  return { pips, tiles, dominoes, medianD, whiteThreshold: WHITE };
+}
+
+/**
+ * A pip outside every domino and smaller than this fraction of the median is a stray.
+ * Measured: real pips left outside every domino (their bar was missed) 0.9+; a
+ * speck beside a tile 0.75.
+ */
+const STRAY_MAX_SIZE_RATIO = 0.8;
+/** Pixels within this many radii of a found pip are not part of a bar. */
+const BAR_PIP_CLEARANCE_RADII = 1.25;
+
+/**
+ * The blob with the pixels of any pip on it removed, re-measured (centroid, axis,
+ * extents). Returns the blob itself when no pip touches it, and null when nothing
+ * is left.
+ */
+function withoutPips(b: Blob, pips: readonly Pip[], W: number): Blob | null {
+  const near = pips.filter(
+    (p) =>
+      Math.hypot(p.x - b.cx, p.y - b.cy) <
+      b.majorExtent / 2 + BAR_PIP_CLEARANCE_RADII * p.r + 2,
+  );
+  if (!near.length) return b;
+  const kept: number[] = [];
+  for (const i of b.px) {
+    const x = i % W;
+    const y = (i - x) / W;
+    if (!near.some((p) => Math.hypot(x - p.x, y - p.y) < BAR_PIP_CLEARANCE_RADII * p.r)) kept.push(i);
+  }
+  if (kept.length < MIN_PIP_AREA) return null;
+  if (kept.length === b.px.length) return b;
+  let sx = 0;
+  let sy = 0;
+  for (const i of kept) {
+    const x = i % W;
+    sx += x;
+    sy += (i - x) / W;
+  }
+  const n = kept.length;
+  const cx = sx / n;
+  const cy = sy / n;
+  let cxx = 0;
+  let cyy = 0;
+  let cxy = 0;
+  for (const i of kept) {
+    const x = i % W;
+    const dx = x - cx;
+    const dy = (i - x) / W - cy;
+    cxx += dx * dx;
+    cyy += dy * dy;
+    cxy += dx * dy;
+  }
+  cxx /= n;
+  cyy /= n;
+  cxy /= n;
+  const th = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+  const ux = Math.cos(th);
+  const uy = Math.sin(th);
+  const varU = cxx * ux * ux + 2 * cxy * ux * uy + cyy * uy * uy;
+  const varV = cxx * uy * uy - 2 * cxy * ux * uy + cyy * ux * ux;
+  return {
+    ...b,
+    cx,
+    cy,
+    a: n,
+    ux,
+    uy,
+    majorExtent: 2 * Math.sqrt(Math.max(0, 3 * varU)),
+    minorExtent: 2 * Math.sqrt(Math.max(0, 3 * varV)),
+    px: Int32Array.from(kept),
+  };
+}
+
+/** A divider bar is this many pip diameters long at least... */
+const BAR_MIN_LENGTH_DIAMETERS = 2.5;
+/** ...at most this thick... */
+const BAR_MAX_THICKNESS_DIAMETERS = 0.7;
+/** ...at least this many times as long as it is thick... */
+const BAR_MIN_ELONGATION = 4;
+/** ...and at most this bright, as a fraction of its face's brightness. */
+const BAR_MAX_BRIGHTNESS = 0.35;
+/**
+ * Pips belong to a bar's tile within these extents, in bar lengths. Measured over
+ * 583 pips in six photos: at most 0.53 across and 1.16 along, from the bar centre.
+ */
+const TILE_HALF_WIDTH_BARS = 0.65;
+/**
+ * A tile's outline, in bar lengths from its centre: the face of a free-standing
+ * tile measures 0.66 across and 1.30-1.33 along (two photos). Also the area that
+ * must be in the photo for a half to be checked.
+ */
+const TILE_OUTLINE_WIDTH_BARS = 0.66;
+const TILE_OUTLINE_LENGTH_BARS = 1.31;
+const TILE_HALF_LENGTH_BARS = 1.3;
+
+/**
+ * Finds divider bars among the non-pip blobs and groups pips into each bar's tile
+ * halves. A bar must be near-black (the gap between touching tiles, and grain in
+ * the table, are not). Each pip goes to the nearest tile whose extent contains it.
+ */
+function findDominoes(
+  rest: readonly Blob[],
+  pips: readonly Pip[],
+  medianD: number,
+  isDarkAsBar: (b: Blob) => boolean,
+  W: number,
+  H: number,
+): Domino[] {
+  const bars: Domino[] = [];
+  for (const blob of rest) {
+    if (blob.majorExtent < BAR_MIN_LENGTH_DIAMETERS * medianD) continue;
+    // A pip touching the bar is part of this blob and makes it look too thick:
+    // measure the blob again without the pixels of any pip found on it.
+    const b = withoutPips(blob, pips, W);
+    if (!b) continue;
+    if (b.majorExtent < BAR_MIN_LENGTH_DIAMETERS * medianD) continue;
+    if (b.minorExtent > BAR_MAX_THICKNESS_DIAMETERS * medianD) continue;
+    if (b.majorExtent < BAR_MIN_ELONGATION * Math.max(1, b.minorExtent)) continue;
+    if (bars.some((d) => Math.hypot(d.cx - b.cx, d.cy - b.cy) < medianD)) continue;
+    // (Testing for face along its sides does not work: on 7s, 9s and 12s pips crowd
+    // both sides of the bar. Neither does "inside a filled face": on a small photo
+    // the bar cuts its face in two.)
+    if (!isDarkAsBar(b)) continue;
+    bars.push({
+      cx: b.cx,
+      cy: b.cy,
+      ux: b.ux,
+      uy: b.uy,
+      barLength: b.majorExtent,
+      scale: b.majorExtent,
+      halves: [[], []],
+      checks: [null, null],
+    });
+  }
+  if (!bars.length) return bars;
+  // Every tile in one photo is the same size, and one bar can measure short where a
+  // pip touching it was split off, so size every tile from the median bar.
+  const scale = median(bars.map((d) => d.barLength));
+  return assignToDominoes(
+    bars.map((d) => ({ ...d, scale })),
+    pips,
+    W,
+    H,
+  );
+}
+
+/**
+ * Puts each pip into the half of the nearest domino whose extent holds it, and
+ * checks every fully visible half against the set's layouts. Pure: returns new
+ * dominoes. The app calls this again after a hand correction, so a half fixed by
+ * hand stops being flagged.
+ */
+export function assignToDominoes(
+  dominoes: readonly Domino[],
+  pips: readonly Pip[],
+  W: number,
+  H: number,
+): Domino[] {
+  const out: Domino[] = dominoes.map((d) => ({
+    ...d,
+    halves: [[], []],
+    checks: [null, null],
+  }));
+  pips.forEach((p, i) => {
+    let best: Domino | null = null;
+    let bestD = Infinity;
+    let bestSide = 0;
+    for (const d of out) {
+      const dx = p.x - d.cx;
+      const dy = p.y - d.cy;
+      const u = (dx * d.ux + dy * d.uy) / d.scale;
+      const v = (-dx * d.uy + dy * d.ux) / d.scale;
+      const nu = Math.abs(u) / TILE_HALF_WIDTH_BARS;
+      const nv = Math.abs(v) / TILE_HALF_LENGTH_BARS;
+      if (nu > 1 || nv > 1) continue;
+      const dist = Math.max(nu, nv);
+      if (dist < bestD) {
+        bestD = dist;
+        best = d;
+        bestSide = v < 0 ? 0 : 1;
+      }
+    }
+    if (best) best.halves[bestSide].push(i);
+  });
+
+  // Check each half against the set's layouts, in the half's own frame: x along the
+  // bar, y away from it, in bar lengths.
+  for (const d of out) {
+    const nx = -d.uy;
+    const ny = d.ux;
+    for (const side of [0, 1] as const) {
+      // The whole half must be in the photo, or some of its pips cannot be seen.
+      if (halfOutline(d, side).some(([x, y]) => x < 0 || y < 0 || x >= W || y >= H)) continue;
+      const sgn = side === 0 ? -1 : 1;
+      const pts = d.halves[side].map((i) => {
+        const dx = pips[i].x - d.cx;
+        const dy = pips[i].y - d.cy;
+        return [(dx * d.ux + dy * d.uy) / d.scale, (sgn * (dx * nx + dy * ny)) / d.scale] as const;
+      });
+      d.checks[side] = checkHalf(pts);
+    }
+  }
+  return out;
+}
+
+/**
+ * Corners of one half of a domino in image pixels (side 0 is where v < 0), or of
+ * the whole tile when `side` is omitted. For drawing, and for the visibility test.
+ */
+export function halfOutline(d: Domino, side?: 0 | 1): [number, number][] {
+  const nx = -d.uy;
+  const ny = d.ux;
+  const [v0, v1] =
+    side === undefined
+      ? [-TILE_OUTLINE_LENGTH_BARS, TILE_OUTLINE_LENGTH_BARS]
+      : side === 0
+        ? [-TILE_OUTLINE_LENGTH_BARS, 0]
+        : [0, TILE_OUTLINE_LENGTH_BARS];
+  const w = TILE_OUTLINE_WIDTH_BARS;
+  return (
+    [
+      [-w, v0],
+      [w, v0],
+      [w, v1],
+      [-w, v1],
+    ] as const
+  ).map(([u, v]) => [
+    d.cx + d.scale * (u * d.ux + v * nx),
+    d.cy + d.scale * (u * d.uy + v * ny),
+  ]);
 }
 
 /**
