@@ -12,6 +12,9 @@
  *     upscaled 4x: rows1-2/cols0-1 = 8, rows3-5/cols0-2 = 45,
  *     rows8-10/cols3-5 = 117, rows13-15/cols0-2 = 135.
  *
+ * The newer white set (big pips touching a long, thin divider line) is covered by a
+ * synthetic test until a raw photo of it is added here.
+ *
  * Last measured: all four crops exact; the EveryDomino blocks exact except
  * rows8-10 (114-115 of 117: two touching orange pips that still look round are
  * counted as one).
@@ -50,7 +53,12 @@
  *     spread) so tap-to-correct still has something to hit. "A single pip's area" is
  *     measured from the nearest few accepted pips, not the whole image: a 3-pip half
  *     has far bigger pips than a 15-pip half, so a global average mis-scales both.
- *     Detections are then de-duplicated, because the margin in step 5 makes two
+ *     NEW (d): before that area-ratio split, a failed blob is first reduced to its
+     "core" (pixels about a quarter pip diameter from its edge, by distance
+     transform). Thin parts (the divider bar, the neck between touching pips) vanish,
+     and each remaining pip-deep core inside the face counts as a pip. This is what
+     separates a pip from a divider bar it touches.
+     Detections are then de-duplicated, because the margin in step 5 makes two
  *     touching tiles each find the pips sitting near their shared edge.
  *  5. Two passes. The first pass measures a median pip diameter; the second re-runs
  *     the search with a margin of 0.7 median diameters around each tile so pips that
@@ -188,6 +196,8 @@ interface Blob {
   uy: number;
   majorExtent: number;
   minorExtent: number;
+  /** Absolute image indices (y * W + x) of the blob's eroded pixels. */
+  px: Int32Array;
 }
 
 /** Pixel must be at least this pale to be considered part of a face. */
@@ -236,6 +246,26 @@ const MERGE_MAX_ELONGATION = 1.5;
 const MERGE_MAX_THICKNESS = 2.2;
 /** ...and no longer than this many pip diameters for its pip count. */
 const MERGE_MAX_LENGTH_PER_PIP = 1.7;
+/**
+ * Core split (tried before the area-ratio split above). A blob that fails the
+ * single-pip test is reduced to its "core": the pixels at least this many nearby pip
+ * diameters from its edge. The divider bar and the neck between two touching pips
+ * are thinner than twice that, so they vanish and each pip leaves one round core.
+ * This is what handles a pip touching the divider bar, which the newer set (big
+ * pips, long thin bar) does constantly: bar + pip used to be one blob that was
+ * either dropped (losing the pip) or split along the bar (inventing 2-3 pips).
+ */
+const CORE_DEPTH_DIAMETERS = 0.28;
+/** Only blobs up to this many single-pip areas are core-split (not table / rings). */
+const CORE_MAX_AREA_RATIO = MAX_MERGED_PIPS + 3;
+/** A core must hold at least this fraction of one pip's expected core area. */
+const CORE_MIN_FRACTION = 0.3;
+/**
+ * ...and its deepest pixel must be at least this fraction of a pip radius from the
+ * blob's edge. Measured: real pips touching a bar 0.96; the thickest old-set divider
+ * bars (small pips, so the bar is relatively fat) 0.83 at most.
+ */
+const CORE_MIN_PEAK = 0.85;
 /** Second-pass search margin, in median pip diameters. */
 const EDGE_MARGIN_DIAMETERS = 0.7;
 const MIN_SIZE_RATIO = 0.55;
@@ -517,10 +547,12 @@ export function analyzeImage(
         let sxx = 0;
         let syy = 0;
         let sxy = 0;
+        const px: number[] = [];
         while (sp) {
           const q = st[--sp];
           const x = q % bw;
           const y = (q - x) / bw;
+          px.push((by0 + y) * W + bx0 + x);
           a++;
           sx += x;
           sy += y;
@@ -576,6 +608,7 @@ export function analyzeImage(
           // Full extent of a uniform distribution with this variance.
           majorExtent: 2 * Math.sqrt(Math.max(0, 3 * varU)),
           minorExtent: 2 * Math.sqrt(Math.max(0, 3 * varV)),
+          px: Int32Array.from(px),
         });
       }
     });
@@ -647,6 +680,22 @@ export function analyzeImage(
       const singleR = median(near.map((n) => n.d / 2));
       const singleD = singleR * 2;
       const ratio = b.a / singleArea;
+      if (ratio <= CORE_MAX_AREA_RATIO) {
+        const R = rects[b.tileIdx];
+        const cores = coreSplit(b, singleD, W);
+        // Only inside the face itself: the divider bar is always there, while the
+        // search margin outside the face is bare table, whose grain can leave cores.
+        const insideFace = (p: { x: number; y: number }): boolean => {
+          const pu = (p.x - R.mx) * R.ux + (p.y - R.my) * R.uy;
+          const pv = (p.x - R.mx) * R.vx + (p.y - R.my) * R.vy;
+          return pu >= R.u0 && pu <= R.u1 && pv >= R.v0 && pv <= R.v1;
+        };
+        if (cores && cores.every(insideFace)) {
+          note(b, `cores:${cores.length}`);
+          for (const p of cores) out.push({ x: p.x, y: p.y, r: singleR, tile: b.tileIdx });
+          continue;
+        }
+      }
       const k = Math.round(ratio);
       if (k < 2 || k > MAX_MERGED_PIPS) {
         note(b, `rejected:k=${k}(ratio ${ratio.toFixed(2)})`);
@@ -757,6 +806,143 @@ export function analyzeImage(
     };
   }
   return { pips, tiles, medianD, whiteThreshold: WHITE };
+}
+
+/**
+ * Splits one blob at its thin parts: keeps only pixels at least
+ * CORE_DEPTH_DIAMETERS * singleD from the blob's edge (chamfer distance), and returns
+ * one pip per resulting core, or several spread along a core that is still an
+ * elongated run of pips. Returns null when no core is pip-sized, or when any core is
+ * not plausibly 1..MAX_MERGED_PIPS pips, so the caller falls back to the area-ratio
+ * split.
+ */
+function coreSplit(
+  b: Blob,
+  singleD: number,
+  W: number,
+): { x: number; y: number }[] | null {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const i of b.px) {
+    const x = i % W;
+    const y = (i - x) / W;
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
+  // One pixel of background padding all round.
+  const bw = x1 - x0 + 3;
+  const bh = y1 - y0 + 3;
+  const INF = 1 << 20;
+  const dist = new Int32Array(bw * bh);
+  for (const i of b.px) {
+    const x = i % W;
+    const y = (i - x) / W;
+    dist[(y - y0 + 1) * bw + (x - x0 + 1)] = INF;
+  }
+  // 3-4 chamfer distance transform (units of 1/3 pixel).
+  for (let y = 1; y < bh - 1; y++)
+    for (let x = 1; x < bw - 1; x++) {
+      const q = y * bw + x;
+      if (!dist[q]) continue;
+      dist[q] = Math.min(
+        dist[q],
+        dist[q - 1] + 3,
+        dist[q - bw] + 3,
+        dist[q - bw - 1] + 4,
+        dist[q - bw + 1] + 4,
+      );
+    }
+  for (let y = bh - 2; y >= 1; y--)
+    for (let x = bw - 2; x >= 1; x--) {
+      const q = y * bw + x;
+      if (!dist[q]) continue;
+      dist[q] = Math.min(
+        dist[q],
+        dist[q + 1] + 3,
+        dist[q + bw] + 3,
+        dist[q + bw + 1] + 4,
+        dist[q + bw - 1] + 4,
+      );
+    }
+
+  // The blob is already eroded by one pixel, so a pip of radius R reaches depth R-1.
+  const depth = CORE_DEPTH_DIAMETERS * singleD;
+  const thr = Math.max(3, Math.round(3 * depth));
+  const coreR = Math.max(1, singleD / 2 - 1 - depth);
+  const oneCore = Math.PI * coreR * coreR;
+
+  const seen = new Uint8Array(bw * bh);
+  const st = new Int32Array(bw * bh);
+  const out: { x: number; y: number }[] = [];
+  for (let q0 = 0; q0 < bw * bh; q0++) {
+    if (seen[q0] || dist[q0] < thr) continue;
+    seen[q0] = 1;
+    let sp = 0;
+    st[sp++] = q0;
+    let a = 0;
+    let sx = 0;
+    let sy = 0;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    let peak = 0;
+    while (sp) {
+      const q = st[--sp];
+      const x = q % bw;
+      const y = (q - x) / bw;
+      if (dist[q] > peak) peak = dist[q];
+      a++;
+      sx += x;
+      sy += y;
+      sxx += x * x;
+      syy += y * y;
+      sxy += x * y;
+      for (const nq of [q - 1, q + 1, q - bw, q + bw]) {
+        if (!seen[nq] && dist[nq] >= thr) {
+          seen[nq] = 1;
+          st[sp++] = nq;
+        }
+      }
+    }
+    const ratio = a / oneCore;
+    if (ratio < CORE_MIN_FRACTION) continue; // a speck where the bar is a bit thick
+    // A pip's centre is about one radius from its edge; the middle of a divider bar
+    // is half the bar's thickness from it. On sets with small pips the bar is almost a
+    // pip radius thick, so a core alone is not proof: its deepest point must be too.
+    if (peak / 3 < CORE_MIN_PEAK * (singleD / 2 - 1)) continue;
+    const k = Math.max(1, Math.round(ratio));
+    if (k > MAX_MERGED_PIPS) return null;
+    const cx = sx / a;
+    const cy = sy / a;
+    const cxx = sxx / a - cx * cx;
+    const cyy = syy / a - cy * cy;
+    const cxy = sxy / a - cx * cy;
+    const th = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const ux = Math.cos(th);
+    const uy = Math.sin(th);
+    const varU = cxx * ux * ux + 2 * cxy * ux * uy + cyy * uy * uy;
+    const varV = cxx * uy * uy - 2 * cxy * ux * uy + cyy * ux * ux;
+    const major = 2 * Math.sqrt(Math.max(0, 3 * varU));
+    const minor = 2 * Math.sqrt(Math.max(0, 3 * varV));
+    // A single core is round; a run of k cores is still no thicker than one.
+    if (k === 1 && major > 2.5 * Math.max(1, minor) + 2) return null;
+    const ax = x0 - 1 + cx;
+    const ay = y0 - 1 + cy;
+    if (k === 1) {
+      out.push({ x: ax, y: ay });
+      continue;
+    }
+    const len = Math.max(major + 2 * depth, singleD * k * 0.8);
+    for (let i = 0; i < k; i++) {
+      const t = (-0.5 + (2 * i + 1) / (2 * k)) * len;
+      out.push({ x: ax + t * ux, y: ay + t * uy });
+    }
+  }
+  return out.length ? out : null;
 }
 
 /**

@@ -185,4 +185,39 @@ describe('analyzeImage on synthetic tiles', () => {
     expect(res.pips).toHaveLength(8);
     expect(res.pips.every((p) => p.tile === 0)).toBe(true);
   });
+
+  it('counts a pip touching a thin divider line once, and never the line itself', () => {
+    // The newer white set: big pips on 1-7 halves and a long, thin black divider that
+    // pips often touch. Bar + pip used to threshold into one blob that was either
+    // dropped (losing the pip) or split along the bar (inventing 2-3 pips).
+    const c = canvas(620, 700);
+    const face: Rgb = [238, 236, 230];
+    const bar: Rgb = [25, 25, 25];
+    const green: Rgb = [20, 60, 30];
+    const gray: Rgb = [90, 90, 95];
+    // 7|2, with one of the 2s touching the bar from below.
+    c.rect(100, 150, 290, 530, face).rect(120, 335, 270, 343, bar);
+    for (const [x, y] of [
+      [140, 190],
+      [250, 190],
+      [140, 240],
+      [195, 240],
+      [250, 240],
+      [140, 290],
+      [250, 290],
+    ])
+      c.disc(x, y, 21, gray);
+    c.disc(240, 364, 21, green).disc(140, 480, 21, green);
+    // 1|1, with the top 1 touching the bar from above.
+    c.rect(320, 150, 510, 530, face).rect(340, 335, 490, 343, bar);
+    c.disc(370, 315, 21, green).disc(450, 460, 21, [40, 140, 200]);
+
+    const res = analyzeImage(c.image, { whiteThreshold: 180, autoWhite: true });
+
+    expect(res.tiles).toHaveLength(2);
+    expect(tileCounts(res.pips, res.tiles.length).sort((a, b) => a - b)).toEqual([2, 9]);
+    // Nothing is placed on the bar itself, away from the touching pips.
+    const onBar = res.pips.filter((p) => Math.abs(p.y - 339) < 8);
+    expect(onBar).toHaveLength(0);
+  });
 });
