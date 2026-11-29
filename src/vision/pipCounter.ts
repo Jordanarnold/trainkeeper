@@ -289,7 +289,9 @@ const RETHRESHOLD_MIN_DEPTH = 2.5;
 const RETHRESHOLD_DARK_PERCENTILE = 0.2;
 /** ...and pixels more saturated than this stay pip pixels (orange, yellow, red). */
 const RETHRESHOLD_SAT = 110;
-/** The re-thresholded pieces must keep this fraction of the blob's area. */
+/** Cutoffs tried, as a fraction of the way from the blob's darkest pixels up to the face. */
+const RETHRESHOLD_LEVELS = [0.5, 0.38, 0.26];
+/** A lone re-thresholded pip must keep this fraction of the blob's area. */
 const RETHRESHOLD_MIN_KEPT = 0.6;
 /** A merged-split pip this many radii from a clean one is the same pip. */
 const INFERRED_OVERLAP_RADII = 1.2;
@@ -696,8 +698,7 @@ export function analyzeImage(
     b.fill >= MIN_PIP_FILL; // circle ~ 0.785
 
   /**
-   * Re-thresholds one failed blob at the midpoint between its face and its own
-   * darkest pixels. Big dark pips (purple, black) are recessed and shade the face
+   * Re-thresholds one failed blob between its face and its own darkest pixels. Big dark pips (purple, black) are recessed and shade the face
    * between them, and that shading is darker than the fixed PIP_DARKER_BY margin, so
    * a whole grid of them thresholds into one blob. Halfway down to the pips' own
    * darkness the shading drops out and the pips come apart. Strongly coloured
@@ -709,7 +710,6 @@ export function analyzeImage(
     const vals = Array.from(b.px, (i) => V[i]).sort((p, q) => p - q);
     const darkV = vals[Math.floor(vals.length * RETHRESHOLD_DARK_PERCENTILE)];
     if (faceV - darkV < RETHRESHOLD_MIN_DEPTH * PIP_DARKER_BY) return null;
-    const T = (faceV + darkV) / 2;
     let x0 = W;
     let y0 = H;
     let x1 = -1;
@@ -736,40 +736,63 @@ export function analyzeImage(
       const y = (i - x) / W;
       inBlob[(y - y0) * bw + (x - x0)] = 1;
     }
-    const grid = new Uint8Array(bw * bh).fill(1);
+    // The blob before erosion: within one pixel of its (eroded) pixels.
+    const near = new Uint8Array(bw * bh);
     for (let y = 1; y < bh - 1; y++)
       for (let x = 1; x < bw - 1; x++) {
         const q = y * bw + x;
-        // Within one pixel of the (eroded) blob, i.e. the blob before erosion.
-        if (
-          !(
-            inBlob[q] ||
-            inBlob[q - 1] ||
-            inBlob[q + 1] ||
-            inBlob[q - bw] ||
-            inBlob[q + bw] ||
-            inBlob[q - bw - 1] ||
-            inBlob[q - bw + 1] ||
-            inBlob[q + bw - 1] ||
-            inBlob[q + bw + 1]
-          )
-        )
-          continue;
-        const gi = (y0 + y) * W + x0 + x;
+        near[q] =
+          inBlob[q] |
+          inBlob[q - 1] |
+          inBlob[q + 1] |
+          inBlob[q - bw] |
+          inBlob[q + bw] |
+          inBlob[q - bw - 1] |
+          inBlob[q - bw + 1] |
+          inBlob[q + bw - 1] |
+          inBlob[q + bw + 1];
+      }
+    const R = rects[b.tileIdx];
+    const insideFace = (p: Blob): boolean => {
+      const pu = (p.cx - R.mx) * R.ux + (p.cy - R.my) * R.uy;
+      const pv = (p.cx - R.mx) * R.vx + (p.cy - R.my) * R.vy;
+      return pu >= R.u0 && pu <= R.u1 && pv >= R.v0 && pv <= R.v1;
+    };
+
+    // Try a few cutoffs, from halfway down to the pips' darkness to closer to it.
+    // Dark pips come apart at the first; pale gray pips on a small photo sit barely
+    // below their shaded gaps and need a stricter one. Keep the cutoff that yields
+    // the most clean pips inside the face (the search margin is bare table).
+    let best: Blob[] | null = null;
+    let bestScore = 0;
+    let bestKept = 0;
+    const grid = new Uint8Array(bw * bh);
+    for (const f of RETHRESHOLD_LEVELS) {
+      const T = darkV + f * (faceV - darkV);
+      grid.fill(1);
+      for (let q = 0; q < bw * bh; q++) {
+        if (!near[q]) continue;
+        const gi = (y0 + ((q / bw) | 0)) * W + x0 + (q % bw);
         if (V[gi] < T || Sat[gi] > RETHRESHOLD_SAT) grid[q] = 0;
       }
-    const parts: Blob[] = [];
-    extractBlobs(grid, bw, bh, x0, y0, b.tileIdx, parts);
-    if (!parts.length) return null;
-    // Only worth it if the blob actually came apart into something pip-like.
-    if (!parts.some(isSinglePip)) return null;
-    // Real pips keep most of the blob when its shading drops out (measured 0.62+,
+      const parts: Blob[] = [];
+      extractBlobs(grid, bw, bh, x0, y0, b.tileIdx, parts);
+      const score = parts.filter((p) => isSinglePip(p) && insideFace(p)).length;
+      if (score > bestScore) {
+        best = parts;
+        bestScore = score;
+        bestKept = parts.reduce((t, p) => t + p.a, 0) / b.a;
+      }
+    }
+    if (!best) return null;
+    // A lone piece must keep most of the blob. Real pips do (measured 0.62+,
     // including a pip touching the divider bar). The dark crevice where four tile
     // corners meet is an X of gap lines with a darker diamond in the middle, and only
-    // that diamond survives (0.2-0.5): it would otherwise become a pip.
-    const kept = parts.reduce((t, p) => t + p.a, 0);
-    if (kept < RETHRESHOLD_MIN_KEPT * b.a) return null;
-    return parts;
+    // that diamond survives (0.2-0.5): it would otherwise become a pip. Several
+    // round pieces are a grid of pips, whatever share of the blob they keep.
+    if (bestScore === 1 && bestKept < RETHRESHOLD_MIN_KEPT) return null;
+    // Round pieces out in the search margin are table, not pips.
+    return best.filter((p) => !isSinglePip(p) || insideFace(p));
   };
 
   /**

@@ -54,6 +54,31 @@ const PHOTOS = [
     note: 'newer white set: big dark recessed pips with shaded gaps, pips touching the divider, dark crevices where tile corners meet',
     expected: 145,
   },
+  // Straight from the camera roll, scaled as the app does (1200 px long side).
+  {
+    file: 'whiteset-4tiles-scattered-expect56.png',
+    tiles: '11|3 2|8 3|14 0|15',
+    note: 'white set, tiles at different angles, pips touching diagonal dividers',
+    expected: 56,
+  },
+  {
+    file: 'whiteset-5tiles-angled-expect61.png',
+    tiles: '3|12 3|4 7|6 11|5 7|3',
+    note: 'white set, five rotated tiles touching, pale gray 12s',
+    expected: 61,
+  },
+  {
+    file: 'whiteset-4tiles-pale-expect70.png',
+    tiles: '9|12 8|14 2|13 12|0',
+    note: 'white set, pale gray and light blue pips, warm light',
+    expected: 70,
+  },
+  {
+    file: 'whiteset-3tiles-expect25.png',
+    tiles: '9|7 0|5 2|2',
+    note: 'white set, three tiles on a glossy table',
+    expected: 25,
+  },
 ] as const;
 
 describe('analyzeImage on photos of the real set', () => {
