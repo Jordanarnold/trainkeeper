@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { analyzeImage, tileCounts, type ImageDataLike } from './pipCounter.ts';
+import { LAYOUTS } from './layouts.ts';
 
 /**
  * Photos of Jordan's actual double-15 set, plus synthetic tiles for the cases the
@@ -74,6 +75,42 @@ const PHOTOS = [
     expected: 70,
   },
   {
+    file: 'whiteset-8tiles-expect118.png',
+    tiles: '11|11 4|12 2|3 1|10 3|10 7|5 5|15 12|7',
+    note: 'white set, eight tiles at many angles, two pairs touching',
+    expected: 118,
+  },
+  {
+    file: 'whiteset-6tiles-expect100.png',
+    tiles: '12|15 14|4 11|10 0|6 11|0 11|6',
+    note: 'white set, landscape, two blanks and three 11s',
+    expected: 100,
+  },
+  {
+    file: 'whiteset-6tiles-expect86.png',
+    tiles: '5|4 3|8 9|12 11|3 2|8 8|13',
+    note: 'white set, tilted tiles, an 8 and a 12 on a diagonal',
+    expected: 86,
+  },
+  {
+    file: 'whiteset-3tiles-bluecast-expect49.png',
+    tiles: '7|15 4|3 8|12',
+    note: 'white set under a blue colour cast: the faces read as pale blue, not white',
+    expected: 49,
+  },
+  {
+    file: 'whiteset-4tiles-expect66.png',
+    tiles: '9|9 4|6 14|11 0|13',
+    note: 'white set, four tiles touching in a row, one shifted',
+    expected: 66,
+  },
+  {
+    file: 'whiteset-5tiles-expect93.png',
+    tiles: '15|2 14|3 5|11 0|15 14|14',
+    note: 'white set on a worn, pale table, two tiles touching',
+    expected: 93,
+  },
+  {
     file: 'whiteset-3tiles-expect25.png',
     tiles: '9|7 0|5 2|2',
     note: 'white set, three tiles on a glossy table',
@@ -138,18 +175,15 @@ const shrink = (img: ImageDataLike, f: number): ImageDataLike => {
   return { data: out, width: w, height: h };
 };
 
-describe('layout check on a photo it miscounts', () => {
-  it('flags the one wrong half and suggests the count that makes the total right', () => {
-    // Photo 2 at three quarters size: one extra dot lands on a 3 (61 pips, counted 62).
+describe('a photo the blob counter miscounted', () => {
+  it('is read right by layout, with nothing flagged', () => {
+    // Photo 2 at three quarters size: blob counting put 4 on a 3 (62 for 61).
     const res = analyzeImage(shrink(loadPng('whiteset-5tiles-angled-expect61.png'), 0.75), {
       whiteThreshold: 180,
       autoWhite: true,
     });
-    const flagged = res.dominoes.flatMap((d) => d.checks.filter((c) => c && !c.fits));
-    expect(res.pips.length).toBe(62);
-    expect(flagged).toEqual([{ count: 4, fits: false, suggestion: 3 }]);
-    const f = flagged[0]!;
-    expect(res.pips.length - f.count + f.suggestion!).toBe(61);
+    expect(res.pips.length).toBe(61);
+    expect(res.dominoes.flatMap((d) => d.checks.filter((c) => c && !c.fits))).toEqual([]);
   });
 });
 
@@ -194,6 +228,34 @@ function canvas(width: number, height: number): Canvas {
   return self.rect(0, 0, width - 1, height - 1, TABLE);
 }
 
+/**
+ * Draws an upright domino centred at (cx, cy) the way real ones are: a face 1.32 bar
+ * lengths wide and 2.62 long, a thin black bar across the middle, and each half's
+ * pips at the standard layout positions (layouts.ts), pip radius given per count in
+ * bar lengths. `counts` is [top, bottom].
+ */
+function domino(
+  c: Canvas,
+  cx: number,
+  cy: number,
+  bar: number,
+  counts: [number, number],
+  pipR: (k: number) => number,
+  colours: [Rgb, Rgb],
+): void {
+  const hw = Math.round(0.66 * bar);
+  const hl = Math.round(1.31 * bar);
+  c.rect(cx - hw, cy - hl, cx + hw, cy + hl, FACE);
+  c.rect(cx - bar / 2, cy - Math.round(0.045 * bar), cx + bar / 2, cy + Math.round(0.045 * bar), [
+    22, 20, 20,
+  ]);
+  ([0, 1] as const).forEach((h) => {
+    const sgn = h === 0 ? -1 : 1;
+    for (const [x, y] of LAYOUTS[counts[h]])
+      c.disc(cx + x * bar, cy + sgn * y * bar, pipR(counts[h]) * bar, colours[h]);
+  });
+}
+
 describe('analyzeImage on synthetic tiles', () => {
   it('finds two separate faces and splits their pips 3 and 5', () => {
     const c = canvas(400, 300);
@@ -223,35 +285,22 @@ describe('analyzeImage on synthetic tiles', () => {
   });
 
   it('counts a packed 15-pip half and a pale 12-pip half, and reads their colours', () => {
-    // The hard real-world shape: a 4x4-minus-one grid of light tan 15s beside a
-    // 4x3 grid of gray 12s, 2px apart, either side of a black divider bar.
-    const c = canvas(700, 400);
-    c.rect(60, 80, 640, 320, FACE).rect(345, 95, 355, 305, [22, 20, 20]);
-    const TAN: Rgb = [190, 160, 120];
-    const GRAY: Rgb = [170, 170, 170];
-    const r = 20;
-    const step = 2 * r + 2;
-    let tan = 0;
-    for (let row = 0; row < 4; row++)
-      for (let col = 0; col < 4; col++) {
-        if (tan === 15) break;
-        c.disc(202.5 + (col - 1.5) * step, 200 + (row - 1.5) * step, r, TAN);
-        tan++;
-      }
-    for (let row = 0; row < 3; row++)
-      for (let col = 0; col < 4; col++)
-        c.disc(497.5 + (col - 1.5) * step, 200 + (row - 1) * step, r, GRAY);
+    // The hard real-world shape: light tan 15s packed beside pale gray 12s, either
+    // side of a black divider bar.
+    const c = canvas(400, 520);
+    domino(c, 200, 260, 120, [15, 12], (k) => (k >= 13 ? 0.1 : 0.105), [
+      [190, 160, 120],
+      [170, 170, 170],
+    ]);
 
     const res = analyzeImage(c.image, { whiteThreshold: 180, autoWhite: true });
 
     expect(res.tiles).toHaveLength(1);
     expect(res.pips).toHaveLength(27);
-    const mid = (res.tiles[0].minX + res.tiles[0].maxX) / 2;
-    const left = res.pips.filter((p) => p.x < mid).length;
-    expect([left, res.pips.length - left].sort((a, b) => b - a)).toEqual([15, 12]);
+    const above = res.pips.filter((p) => p.y < 260).length;
+    expect([above, res.pips.length - above]).toEqual([15, 12]);
 
-    // Colour is exposed so a later pass can cross-check count against the set's
-    // colour-per-number map: tan reads warm, gray reads neutral.
+    // Colour is exposed per half: tan reads warm, gray reads neutral.
     const halves = res.tiles[0].halves;
     const warm = halves.find((h) => h && h.sat > 40);
     const neutral = halves.find((h) => h && h.sat <= 40);
@@ -275,37 +324,29 @@ describe('analyzeImage on synthetic tiles', () => {
   });
 
   it('counts a pip touching a thin divider line once, and never the line itself', () => {
-    // The newer white set: big pips on 1-7 halves and a long, thin black divider that
+    // The newer white set: big pips on low halves and a long, thin black divider that
     // pips often touch. Bar + pip used to threshold into one blob that was either
     // dropped (losing the pip) or split along the bar (inventing 2-3 pips).
-    const c = canvas(620, 700);
-    const face: Rgb = [238, 236, 230];
-    const bar: Rgb = [25, 25, 25];
-    const green: Rgb = [20, 60, 30];
-    const gray: Rgb = [90, 90, 95];
-    // 7|2, with one of the 2s touching the bar from below.
-    c.rect(100, 150, 290, 530, face).rect(120, 335, 270, 343, bar);
-    for (const [x, y] of [
-      [140, 190],
-      [250, 190],
-      [140, 240],
-      [195, 240],
-      [250, 240],
-      [140, 290],
-      [250, 290],
-    ])
-      c.disc(x, y, 21, gray);
-    c.disc(240, 364, 21, green).disc(140, 480, 21, green);
-    // 1|1, with the top 1 touching the bar from above.
-    c.rect(320, 150, 510, 530, face).rect(340, 335, 490, 343, bar);
-    c.disc(370, 315, 21, green).disc(450, 460, 21, [40, 140, 200]);
+    const c = canvas(620, 520);
+    const big = () => 0.17; // pips big enough that the row nearest the bar touches it
+    domino(c, 170, 260, 120, [7, 2], big, [
+      [90, 90, 95],
+      [20, 60, 30],
+    ]);
+    domino(c, 450, 260, 120, [2, 3], big, [
+      [20, 60, 30],
+      [120, 40, 50],
+    ]);
 
     const res = analyzeImage(c.image, { whiteThreshold: 180, autoWhite: true });
 
-    expect(res.tiles).toHaveLength(2);
-    expect(tileCounts(res.pips, res.tiles.length).sort((a, b) => a - b)).toEqual([2, 9]);
-    // Nothing is placed on the bar itself, away from the touching pips.
-    const onBar = res.pips.filter((p) => Math.abs(p.y - 339) < 8);
-    expect(onBar).toHaveLength(0);
+    expect(res.dominoes).toHaveLength(2);
+    expect(
+      res.dominoes
+        .map((d) => d.halves[0].length + d.halves[1].length)
+        .sort((a, b) => a - b),
+    ).toEqual([5, 9]);
+    // Nothing is placed on the bar itself.
+    expect(res.pips.filter((p) => Math.abs(p.y - 260) < 4)).toHaveLength(0);
   });
 });

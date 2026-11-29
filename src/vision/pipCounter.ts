@@ -29,6 +29,9 @@
  * marked NEW for Jordan's actual double-15 set: colour-coded pips, high counts
  * packed into tight 4x4-ish grids, and pale pips on a cream face):
  *
+ *  0. Colour cast. The brightest pixels of a domino photo are tile faces, so each
+ *     channel is scaled to make them neutral before anything else: a blue or warm
+ *     white balance otherwise makes the faces too colourful to pass as white.
  *  1. Face mask. For every pixel compute brightness (max channel) and saturation.
  *     A domino face is pale, near-neutral AND smooth, so we compare each pixel to
  *     the local 5x5 mean brightness (via an integral image). Wood grain and table
@@ -89,12 +92,18 @@
  *     dropped, and each fully visible half is checked against the set's layout for
  *     its count (layouts.ts). A half that does not fit is reported, with the count
  *     whose layout fits but for one pip; the total is never changed here.
+ *  8. Layout-first reading (layoutReader.ts). Each half found by its bar is read by
+ *     asking which of the 16 standard layouts it looks like, rather than by counting
+ *     blobs, and its blob pips are replaced by the reader's. Set-agnostic: pip size
+ *     is searched per half and any contrast with the face counts, whatever colour.
+ *     A half is flagged only when the call is genuinely close.
  *
  * The caller owns rendering and any hand corrections; this module only reports what
  * it found.
  */
 
 import { checkHalf, type HalfCheck } from './layouts.ts';
+import { readHalf, type HalfRead } from './layoutReader.ts';
 
 export type { HalfCheck } from './layouts.ts';
 
@@ -189,6 +198,11 @@ export interface Domino {
    * runs off the photo, whose pips cannot all be seen.
    */
   checks: [HalfCheck | null, HalfCheck | null];
+  /**
+   * Each half read by its layout (layoutReader.ts); null where the half runs off
+   * the photo. A read half's pips in `pips` are the reader's, not blobs.
+   */
+  reads: [HalfRead | null, HalfRead | null];
 }
 
 export interface AnalyzeResult {
@@ -361,6 +375,44 @@ export const DEFAULT_WHITE_THRESHOLD = 180;
 export const WHITE_THRESHOLD_FLOOR = 150;
 export const WHITE_THRESHOLD_CEILING = 240;
 
+/** Pixels at or above this brightness percentile set the white balance. */
+const WB_BRIGHT_PERCENTILE = 0.98;
+/** No channel is boosted by more than this (a strongly coloured scene is not a cast). */
+const WB_MAX_GAIN = 1.6;
+
+/**
+ * Per-channel gains that make the brightest pixels neutral: their mean colour is
+ * scaled up to its own strongest channel. Each gain is between 1 and WB_MAX_GAIN.
+ */
+function whiteBalanceGains(data: Uint8ClampedArray, N: number): [number, number, number] {
+  const hist = new Uint32Array(256);
+  for (let i = 0, j = 0; i < N; i++, j += 4)
+    hist[Math.max(data[j], data[j + 1], data[j + 2])]++;
+  let cut = 255;
+  for (let acc = 0; cut > 0; cut--) {
+    acc += hist[cut];
+    if (acc >= (1 - WB_BRIGHT_PERCENTILE) * N) break;
+  }
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let n = 0;
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    const r = data[j];
+    const g = data[j + 1];
+    const b = data[j + 2];
+    if (Math.max(r, g, b) < cut || Math.max(r, g, b) >= 255) continue; // clipped glare says nothing
+    sr += r;
+    sg += g;
+    sb += b;
+    n++;
+  }
+  if (!n) return [1, 1, 1];
+  const m = Math.max(sr, sg, sb);
+  const gain = (c: number) => Math.min(WB_MAX_GAIN, Math.max(1, m / Math.max(1, c)));
+  return [gain(sr), gain(sg), gain(sb)];
+}
+
 function median(values: number[]): number {
   const s = values.slice().sort((a, b) => a - b);
   return s[s.length >> 1];
@@ -378,13 +430,20 @@ export function analyzeImage(
 
   const data = image.data;
 
+  // ---- 0. Colour cast ----
+  // Tile faces are white, but a camera's white balance can tint them (warm table,
+  // blue window light), and a tinted face is too colourful to pass as one. The
+  // brightest pixels of a domino photo are tile faces, so scale each channel to make
+  // them neutral. A photo without a cast gets gains of about 1.
+  const [gr, gg, gb] = whiteBalanceGains(data, N);
+
   // ---- 1. Per-pixel brightness (max channel) and saturation ----
   const V = new Uint8Array(N);
   const Sat = new Uint8Array(N);
   for (let i = 0, j = 0; i < N; i++, j += 4) {
-    const r = data[j];
-    const g = data[j + 1];
-    const b = data[j + 2];
+    const r = Math.min(255, data[j] * gr);
+    const g = Math.min(255, data[j + 1] * gg);
+    const b = Math.min(255, data[j + 2] * gb);
     const mx = Math.max(r, g, b);
     const mn = Math.min(r, g, b);
     V[i] = mx;
@@ -1074,17 +1133,53 @@ export function analyzeImage(
         return pu >= R.u0 && pu <= R.u1 && pv >= R.v0 && pv <= R.v1;
       }),
     );
+    // The bars give the tile size: a "face" much smaller than a tile, with no bar,
+    // is a bright patch of table (glare, a pale knot), not a tile.
+    const tileArea = 4 * TILE_OUTLINE_WIDTH_BARS * TILE_OUTLINE_LENGTH_BARS * dominoes[0].scale ** 2;
+    const tooSmall = faces.map((c, i) => !faceHasBar[i] && c.area < FACE_MIN_TILE_SHARE * tileArea);
     const kept = pips.filter(
       (p, i) =>
         inDomino[i] ||
         p.tile == null ||
-        !faceHasBar[p.tile] ||
-        p.r * 2 >= STRAY_MAX_SIZE_RATIO * medianD,
+        (!faceHasBar[p.tile] && !tooSmall[p.tile]) ||
+        (faceHasBar[p.tile] && p.r * 2 >= STRAY_MAX_SIZE_RATIO * medianD),
     );
     if (kept.length !== pips.length) {
       pips = kept;
       dominoes = findDominoes(lastRest, pips, medianD, isDarkAsBar, W, H);
     }
+  }
+
+  // ---- 6b. Read each half by its layout ----
+  // Counting blobs fails where pips fuse, fade or have specks beside them; asking
+  // which of the 16 layouts the half looks like does not (measured: every half it
+  // read in 55 photo variants was right). A read half's blob pips are replaced by
+  // the reader's, so rings, totals and tap-to-correct all follow the read.
+  if (dominoes.length) {
+    const replaced = new Uint8Array(pips.length);
+    const added: Pip[] = [];
+    const reads = dominoes.map((d) => {
+      // New pips belong to the face that holds this tile's centre.
+      const face = rects.findIndex((R) => {
+        const pu = (d.cx - R.mx) * R.ux + (d.cy - R.my) * R.uy;
+        const pv = (d.cx - R.mx) * R.vx + (d.cy - R.my) * R.vy;
+        return pu >= R.u0 && pu <= R.u1 && pv >= R.v0 && pv <= R.v1;
+      });
+      return ([0, 1] as const).map((side) => {
+        const r = readHalf(V, Sat, W, H, d, side);
+        if (!r) return null;
+        for (const i of d.halves[side]) replaced[i] = 1;
+        for (const q of r.pips) added.push({ x: q.x, y: q.y, r: q.r, tile: face >= 0 ? face : null });
+        return r;
+      }) as [HalfRead | null, HalfRead | null];
+    });
+    pips = pips.filter((_, i) => !replaced[i]).concat(added);
+    dominoes = assignToDominoes(
+      dominoes.map((d, i) => ({ ...d, reads: reads[i] })),
+      pips,
+      W,
+      H,
+    );
   }
 
   // ---- 6. Per-tile (and per-half) pip colour ----
@@ -1108,6 +1203,13 @@ export function analyzeImage(
   return { pips, tiles, dominoes, medianD, whiteThreshold: WHITE };
 }
 
+/**
+ * Once bars give the tile size, a face without a bar under this share of a tile's
+ * area is a bright patch of table, and its "pips" are dropped. Measured: a patch of
+ * glare on the table 0.10 of a tile; the smallest real piece of a tile whose bar was
+ * missed (a darkened photo splits its face) 0.22.
+ */
+const FACE_MIN_TILE_SHARE = 0.15;
 /**
  * A pip outside every domino and smaller than this fraction of the median is a stray.
  * Measured: real pips left outside every domino (their bar was missed) 0.9+; a
@@ -1240,6 +1342,7 @@ function findDominoes(
       scale: b.majorExtent,
       halves: [[], []],
       checks: [null, null],
+      reads: [null, null],
     });
   }
   if (!bars.length) return bars;
@@ -1343,7 +1446,17 @@ export function assignToDominoes(
         const dy = pips[i].y - d.cy;
         return [(dx * d.ux + dy * d.uy) / d.scale, (sgn * (dx * nx + dy * ny)) / d.scale] as const;
       });
-      d.checks[side] = checkHalf(pts);
+      // A half the reader read, still holding what it read: flag a near-tie
+      // between its best two layouts. After a hand edit, check the edited pips.
+      const read = d.reads[side];
+      if (read && read.count === pts.length) {
+        const fits = !read.unsure;
+        d.checks[side] = {
+          count: read.count,
+          fits,
+          suggestion: fits ? null : read.runnerUpCount,
+        };
+      } else d.checks[side] = checkHalf(pts);
     }
   }
   return out;

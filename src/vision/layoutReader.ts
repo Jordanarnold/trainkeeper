@@ -29,12 +29,19 @@ export interface TileFrame {
 export interface HalfRead {
   /** Count whose layout correlates best. */
   count: number;
-  /** That correlation (0 for a blank half). */
+  /** That correlation (the blank cutoff for a blank half). */
   score: number;
   /** Best correlation among the other counts. */
   runnerUp: number;
   /** Count of the runner-up. */
   runnerUpCount: number;
+  /**
+   * True when the call between `count` and `runnerUpCount` came down to a spot that
+   * is neither clearly a pip nor clearly bare face: show it to a person.
+   */
+  unsure: boolean;
+  /** Where the chosen layout's pips sit, in image pixels, with their radius. */
+  pips: { x: number; y: number; r: number }[];
 }
 
 /** Grid step, in bar lengths. */
@@ -53,6 +60,15 @@ const STRETCHES = [0.92, 1, 1.08];
  * with pips score 0.40+, blank halves 0.03-0.23 (the face's own shading and edge).
  */
 const MIN_SCORE = 0.3;
+
+/** Top two layouts closer than this (in correlation) go to the spot test. */
+const SPOT_TEST_MARGIN = 0.05;
+/** Template positions this close (bar lengths) are the same spot in two layouts. */
+const SAME_SPOT = 0.06;
+/** Outside a subset pair, top two layouts this close in correlation are unsure. */
+const UNSURE_MARGIN = 0.015;
+/** A spot test this close to its cut leaves the half unsure. */
+const SPOT_UNSURE = 0.25;
 
 const NX = Math.round((2 * X_MAX) / STEP) + 1;
 const NY = Math.round((Y_MAX - Y_MIN) / STEP) + 1;
@@ -137,11 +153,14 @@ export function readHalf(
     return { S, area };
   });
 
+  // "Blank" is a candidate too, scoring exactly the cutoff, so its margin over the
+  // best layout is measured like any other count's.
   const bestByCount = new Array<number>(16).fill(-Infinity);
-  bestByCount[0] = 0;
+  bestByCount[0] = MIN_SCORE;
+  const place: { m: number; s: number; dx: number; dy: number; r: number }[] = [];
   for (let k = 1; k <= 15; k++) {
     const tpl = LAYOUTS[k];
-    for (const { S, area } of discs) {
+    for (const [ri, { S, area }] of discs.entries()) {
       const f = (k * area) / N;
       if (f >= 0.9) continue;
       const gain = Math.sqrt(f / (1 - f)) / sd;
@@ -162,21 +181,81 @@ export function readHalf(
               }
               if (!ok) continue;
               const corr = (inSum / (k * area) - mean) * gain;
-              if (corr > bestByCount[k]) bestByCount[k] = corr;
+              if (corr > bestByCount[k]) {
+                bestByCount[k] = corr;
+                place[k] = { m, s, dx, dy, r: RADII[ri] };
+              }
             }
     }
   }
 
-  let count = 1;
-  for (let k = 2; k <= 15; k++) if (bestByCount[k] > bestByCount[count]) count = k;
-  if (bestByCount[count] < MIN_SCORE) count = 0;
+  let count = 0;
+  for (let k = 1; k <= 15; k++) if (bestByCount[k] > bestByCount[count]) count = k;
   let runnerUpCount = count === 0 ? 1 : 0;
   for (let k = 0; k <= 15; k++)
     if (k !== count && bestByCount[k] > bestByCount[runnerUpCount]) runnerUpCount = k;
+
+  // A close call between two layouts is almost always "one is the other plus a pip"
+  // (15 vs 14, 11 vs 10): a single disc barely moves a correlation over 15. So look
+  // where they differ instead: is there a pip-strength mark at the spots only one
+  // of them has, compared with the pips both have?
+  // Other close calls (8 vs 10 sit on different grids, so their differing spots lie
+  // next to real pips) keep the correlation's verdict, and only a near-tie is unsure.
+  let unsure = bestByCount[count] - bestByCount[runnerUpCount] < UNSURE_MARGIN;
+  if (
+    count > 0 &&
+    runnerUpCount > 0 &&
+    bestByCount[count] - bestByCount[runnerUpCount] < SPOT_TEST_MARGIN
+  ) {
+    const spotP = (k: number, [x, y]: readonly [number, number]): number => {
+      const pl = place[k];
+      const ri = RADII.indexOf(pl.r);
+      const i = Math.round((pl.m * x * pl.s + pl.dx + X_MAX) / STEP);
+      const j = Math.round((y * pl.s + pl.dy - Y_MIN) / STEP);
+      if (i < 0 || j < 0 || i >= NX || j >= NY) return 0;
+      return discs[ri].S[j * NX + i] / discs[ri].area;
+    };
+    const big = Math.max(count, runnerUpCount);
+    const small = Math.min(count, runnerUpCount);
+    const near = (a: readonly [number, number], b: readonly [number, number]) =>
+      Math.hypot(a[0] - b[0], a[1] - b[1]) < SAME_SPOT;
+    const bigOnly = LAYOUTS[big].filter((a) => !LAYOUTS[small].some((b) => near(a, b)));
+    const smallOnly = LAYOUTS[small].filter((a) => !LAYOUTS[big].some((b) => near(a, b)));
+    const shared = LAYOUTS[big].filter((a) => LAYOUTS[small].some((b) => near(a, b)));
+    const avg = (k: number, pts: readonly (readonly [number, number])[]) =>
+      pts.length ? pts.reduce((t, q) => t + spotP(k, q), 0) / pts.length : 0;
+    const pipLevel = shared.length ? avg(big, shared) : Math.max(avg(big, bigOnly), avg(small, smallOnly));
+    if (pipLevel > 0 && bigOnly.length && !smallOnly.length) {
+      // The small layout is the big one minus some pips. About 1 when those extra
+      // pips are there, about 0 when they are not.
+      const e = avg(big, bigOnly) / pipLevel;
+      const cut = 0.5;
+      const winner = e > cut ? big : small;
+      if (winner !== count) {
+        runnerUpCount = count;
+        count = winner;
+      }
+      unsure = Math.abs(e - cut) < SPOT_UNSURE;
+    }
+  }
+  const pl = place[count];
+  const pips = pl
+    ? LAYOUTS[count].map(([x, y]) => {
+        const hx = pl.m * x * pl.s + pl.dx;
+        const hy = y * pl.s + pl.dy;
+        return {
+          x: d.cx + d.scale * (hx * d.ux + hy * nx),
+          y: d.cy + d.scale * (hx * d.uy + hy * ny),
+          r: pl.r * d.scale,
+        };
+      })
+    : [];
   return {
     count,
-    score: count === 0 ? 0 : bestByCount[count],
+    score: bestByCount[count],
     runnerUp: bestByCount[runnerUpCount],
     runnerUpCount,
+    unsure,
+    pips,
   };
 }
