@@ -1,8 +1,10 @@
 /**
- * Pip layouts of the white double-15 set, and a check of one half against them.
+ * Standard double-15 pip layouts (shared across sets; only pip size and colour
+ * differ), and a check of one half against them.
  *
  * Coordinates are in a half's own frame, in units of the divider bar's length:
- * x runs across the tile (along the bar), y runs away from the bar. Measured from
+ * x runs across the tile (along the bar), y runs away from the bar. Measured on the
+ * white set from
  * six photos (583 pips). Each number has exactly one layout; the only freedom is a
  * mirror in x, because which end of the bar is "left" depends on how the tile lies.
  *

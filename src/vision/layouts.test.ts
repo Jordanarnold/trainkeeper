@@ -16,7 +16,7 @@ const isSubset = (k: number, dropped: Pt): boolean => {
   return checkHalf(rest).fits;
 };
 
-describe('pip layouts of the white set', () => {
+describe('double-15 pip layouts', () => {
   it('has one layout per number, 0 to 15, with that many pips', () => {
     expect(LAYOUTS).toHaveLength(16);
     LAYOUTS.forEach((l, k) => expect(l).toHaveLength(k));

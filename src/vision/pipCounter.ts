@@ -1199,6 +1199,8 @@ const TILE_HALF_WIDTH_BARS = 0.65;
  */
 const TILE_OUTLINE_WIDTH_BARS = 0.66;
 const TILE_OUTLINE_LENGTH_BARS = 1.31;
+/** Tiles may overlap each other by at most this share of their area (they touch). */
+const TILE_MAX_OVERLAP = 0.25;
 const TILE_HALF_LENGTH_BARS = 1.3;
 
 /**
@@ -1244,12 +1246,48 @@ function findDominoes(
   // Every tile in one photo is the same size, and one bar can measure short where a
   // pip touching it was split off, so size every tile from the median bar.
   const scale = median(bars.map((d) => d.barLength));
-  return assignToDominoes(
-    bars.map((d) => ({ ...d, scale })),
-    pips,
-    W,
-    H,
-  );
+  const sized = bars.map((d) => ({ ...d, scale }));
+  return assignToDominoes(dropOverlapping(sized), pips, W, H);
+}
+
+/**
+ * Real tiles never overlap; touching ones share only an edge. A "bar" found in the
+ * gap between two rows of tiles makes a phantom tile lying across half of each, so
+ * repeatedly drop the tile with the most overlap until none overlaps another by
+ * more than TILE_MAX_OVERLAP of its area.
+ */
+function dropOverlapping(doms: Domino[]): Domino[] {
+  const inside = (d: Domino, x: number, y: number): boolean => {
+    const dx = x - d.cx;
+    const dy = y - d.cy;
+    const u = (dx * d.ux + dy * d.uy) / d.scale;
+    const v = (-dx * d.uy + dy * d.ux) / d.scale;
+    return Math.abs(u) <= TILE_OUTLINE_WIDTH_BARS && Math.abs(v) <= TILE_OUTLINE_LENGTH_BARS;
+  };
+  // Share of each tile's area covered by any other tile, on a coarse grid.
+  const overlap = (d: Domino, others: Domino[]): number => {
+    let hit = 0;
+    let n = 0;
+    const nx = -d.uy;
+    const ny = d.ux;
+    for (let i = 0; i <= 8; i++)
+      for (let j = 0; j <= 16; j++) {
+        const u = (i / 8 - 0.5) * 2 * TILE_OUTLINE_WIDTH_BARS * 0.95;
+        const v = (j / 16 - 0.5) * 2 * TILE_OUTLINE_LENGTH_BARS * 0.95;
+        const x = d.cx + d.scale * (u * d.ux + v * nx);
+        const y = d.cy + d.scale * (u * d.uy + v * ny);
+        n++;
+        if (others.some((o) => o !== d && inside(o, x, y))) hit++;
+      }
+    return hit / n;
+  };
+  let cur = doms;
+  for (;;) {
+    const ov = cur.map((d) => overlap(d, cur));
+    const worst = ov.reduce((bi, v, i) => (v > ov[bi] ? i : bi), 0);
+    if (!cur.length || ov[worst] <= TILE_MAX_OVERLAP) return cur;
+    cur = cur.filter((_, i) => i !== worst);
+  }
 }
 
 /**
